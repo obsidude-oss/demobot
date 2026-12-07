@@ -366,6 +366,24 @@ class CopyRuleEngine:
         notional = equity * pct / 100.0
         return int(notional / price * 1e6) / 1e6
 
+    def _entry_size_pct(self, pos, confluence_n: int = 0) -> float:
+        """Per-candidate sizing.  Base behavior: the fixed rules percentage.
+
+        When an upper layer (AlphaCopyEngine) registers a ``size_pct_hook``
+        callable, ITS per-candidate percentage wins (fractional Kelly-lite
+        etc.).  Hook failures are contained: any exception or non-positive
+        value falls back to the fixed pct — sizing may never brick a copy.
+        """
+        hook = getattr(self, "size_pct_hook", None)
+        if callable(hook):
+            try:
+                v = float(hook(pos, confluence_n))
+                if v > 0:
+                    return v
+            except Exception:
+                pass
+        return self.rules.max_position_pct
+
     # -------------------------- exit copying ----------------------------------
     def process_exits(self, events: list, broker: PaperBroker,
                       notifier: Notifier | None = None,
@@ -522,13 +540,15 @@ class CopyRuleEngine:
                 continue
             # portfolio heat governor: FIFO-evict oldest copies when the
             # incoming copy would push gross notional past the ceiling
+            # (projection uses THIS candidate's actual sizing pct)
+            proj_pct = self._entry_size_pct(pos, cn)
             if r.max_heat_pct > 0 and self.gross_heat_pct(
-                    broker, marks, equity) + r.max_position_pct > \
+                    broker, marks, equity) + proj_pct > \
                     r.max_heat_pct:
                 self._enforce_heat(broker, marks, equity, notifier=notifier,
                                    now=now)
             price = float(pos.current_price)
-            qty = self.size_qty(equity, r.max_position_pct, price)
+            qty = self.size_qty(equity, proj_pct, price)
             ok = qty > 0
             note = ""
             if cn >= r.confluence_min_holders:

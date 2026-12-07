@@ -111,6 +111,15 @@ class AssetMeta:
     id: int
     symbol: str = ""
     name: str = ""
+    # coarse exposure groups (ADDITIVE, used by copycat_alpha's anti-cluster
+    # gate; real /assets rows carry assetClass like "equities"|"crypto" and
+    # a finer resolvedAssetClass like "stocks"|"etf"|"coins")
+    asset_class: str = ""
+    resolved_asset_class: str = ""
+
+    def cluster_label(self) -> str:
+        return (self.resolved_asset_class or self.asset_class or
+                "").strip().lower()
 
 
 def _num(v, cast=float):
@@ -416,7 +425,10 @@ class CentaurClient:
                         continue
                     self._symbols[aid] = AssetMeta(
                         id=aid, symbol=meta.get("symbol") or "",
-                        name=meta.get("name") or "")
+                        name=meta.get("name") or "",
+                        asset_class=meta.get("asset_class") or "",
+                        resolved_asset_class=
+                            meta.get("resolved_asset_class") or "")
                     n += 1
                 if n:
                     self.last_assets_source = "disk"
@@ -434,7 +446,10 @@ class CentaurClient:
             payload = {"version": 1, "saved_at": time.time(),
                        "ttl_sec": self.assets_ttl_sec,
                        "symbols": {aid: {"symbol": m.symbol,
-                                         "name": m.name}
+                                         "name": m.name,
+                                         "asset_class": m.asset_class,
+                                         "resolved_asset_class":
+                                             m.resolved_asset_class}
                                    for aid, m in self._symbols.items()}}
             with open(tmp, "w") as f:
                 json.dump(payload, f, separators=(",", ":"))
@@ -470,7 +485,10 @@ class CentaurClient:
                     continue
                 self._symbols[aid] = AssetMeta(
                     id=int(aid), symbol=row.get("symbol") or "",
-                    name=row.get("name") or "")
+                    name=row.get("name") or "",
+                    asset_class=row.get("assetClass") or "",
+                    resolved_asset_class=
+                        row.get("resolvedAssetClass") or "")
             if pending:
                 pending -= set(self._symbols)
                 if not pending:

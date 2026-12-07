@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from demobot.copycat import CopyRuleEngine, CopyRules, CopySignalStore
+from demobot.volatility import (VolRegistry, are_correlated, vol_brackets)
 
 DEFAULT_CONFIG_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -66,6 +67,34 @@ class AlphaConfig:
     trail_pct: float = 2.5
     time_stop_hours: float = 72.0
     flat_band_pct: float = 0.5              # |return| <= band counts as flat
+    # --- volatility-normalized exits (overrides the ladder above ONLY for
+    # assets with enough observed history in VolRegistry; everyone else
+    # keeps the fixed ladder => legacy behavior unchanged) ---
+    vol_stops_enabled: bool = True
+    vol_stop_cap_pct: float = 8.0           # "-8%" leg of max(-1.5*ATR,-8%)
+    vol_stop_floor_pct: float = 1.0         # noise guard: never tighter
+    vol_atr_multiple: float = 1.5
+    vol_tp_multiple: float = 2.0            # tp = 2x stop distance
+    vol_arm_multiple: float = 1.0           # trail arms at +1x stop dist
+    vol_trail_multiple: float = 0.5         # ...and trails 0.5x stop dist
+    vol_min_price_points: int = 4
+    # --- trade-quality gates (documented in copycat_alpha.toml) ---
+    gate_max_position_age_hours: float = 72.0   # fresh conviction only
+    gate_reject_unknown_age: bool = False       # openedAt unparseable ->
+                                                # benefit of doubt (logged)
+    anti_cluster_enabled: bool = True
+    anti_cluster_max_same_day: int = 2          # incl. the new entry
+    anti_cluster_same_day_window_h: float = 24.0
+    anti_cluster_corr_threshold: float = 0.85   # return-series merge
+    gate_fee_edge_fraction: float = 0.40        # RT cost < 40% of tp dist
+    gate_spread_proxy_pct: float = 0.25         # half-spread assumption
+    # --- fractional Kelly-lite sizing ---
+    kelly_sizing_enabled: bool = True
+    kelly_base_pct: float = 1.0
+    kelly_min_pct: float = 0.5
+    kelly_max_pct: float = 3.0
+    kelly_vol_lo: float = 0.5               # inverse-vol multiplier bounds
+    kelly_vol_hi: float = 2.0
     # --- risk ---
     portfolio_heat_cap: float = 0.35        # used only if optimizer absent
 
@@ -108,7 +137,8 @@ def load_config(path: str | None = None) -> AlphaConfig:
     except ModuleNotFoundError:              # py<3.11 fallback: naive parser
         raw = _naive_toml(p)
     merged: dict = {}
-    for section in ("selection", "exits", "risk", "alpha"):
+    for section in ("selection", "exits", "risk", "alpha", "volatility",
+                    "quality_gates", "sizing"):
         vals = raw.get(section)
         if isinstance(vals, dict):
             merged.update(vals)
@@ -370,6 +400,9 @@ class AlphaExitTracker:
     def __init__(self, path: str | None = None):
         self.path = path
         self.state: dict[str, dict] = {}
+        self.exits: list[dict] = []     # closed-trade audit trail (ADDITIVE
+                                        # to the v1 schema; older readers of
+                                        # this file only look at 'positions')
         self._load()
 
     def get(self, symbol: str) -> dict:
@@ -379,6 +412,17 @@ class AlphaExitTracker:
         st = self.get(symbol)
         st["hw"] = max(float(st.get("hw") or 0.0), float(price))
         return st
+
+    def record_exit(self, symbol: str, ts: float, reason: str, price: float,
+                    entry_price: float, ret_pct: float,
+                    fill_assumed: bool = True) -> None:
+        """Append one realized exit to the audit trail (profit-report v2
+        consumes this for stop-effectiveness analytics)."""
+        self.exits.append({
+            "symbol": symbol, "ts": float(ts), "reason": reason,
+            "price": float(price), "entry_price": float(entry_price),
+            "ret_pct": float(ret_pct),
+            "fill_assumed": bool(fill_assumed)})
 
     def clear(self, symbol: str) -> None:
         self.state.pop(symbol, None)
@@ -393,6 +437,9 @@ class AlphaExitTracker:
                 self.state = {str(k): {"armed": bool(v.get("armed")),
                                        "hw": float(v.get("hw") or 0.0)}
                               for k, v in raw["positions"].items()}
+            ex = raw.get("exits")
+            if isinstance(ex, list):
+                self.exits = [e for e in ex if isinstance(e, dict)]
         except (OSError, ValueError, TypeError, AttributeError):
             self.state = {}
 
@@ -403,19 +450,29 @@ class AlphaExitTracker:
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"version": 1, "saved_at": time.time(),
-                       "positions": self.state}, f, indent=1)
+                       "positions": self.state,
+                       "exits": self.exits[-200:]}, f, indent=1)
         os.replace(tmp, self.path)
 
 
 def evaluate_exit(side: str, entry_price: float, price: float,
                   opened_ts: float, now: float, cfg: AlphaConfig,
-                  tracker_state: dict) -> tuple[str | None, dict]:
+                  tracker_state: dict, *,
+                  stop_pct: float | None = None,
+                  tp_pct: float | None = None,
+                  arm_pct: float | None = None,
+                  trail_pct: float | None = None) -> tuple[str | None, dict]:
     """Pure exit ladder for ONE position snapshot.
 
     Returns (reason|None, updated_tracker_state).  Priority (first match
     wins): hard stop -> take-profit -> trailing stop -> time stop.
     All thresholds are hand-tested at their EXACT boundaries in the suite.
     Shorts are supported symmetrically even though longs_only is default.
+
+    The optional *_pct kwargs let the VOLATILITY-NORMALIZED brackets
+    (demobot.volatility.vol_brackets) override the fixed ladder per asset;
+    None (no vol data) keeps the compiled-in percentages — the legacy
+    behavior every pre-volatility test asserts on.
     """
     st = {"armed": bool(tracker_state.get("armed")),
           "hw": float(tracker_state.get("hw") or 0.0)}
@@ -423,8 +480,10 @@ def evaluate_exit(side: str, entry_price: float, price: float,
         return None, st
     sign = 1.0 if side == "long" else -1.0
     ret_pct = sign * (price / entry_price - 1.0) * 100.0
-    stop, tp = cfg.stop_loss_pct, cfg.take_profit_pct
-    arm, trail = cfg.trail_arm_pct, cfg.trail_pct
+    stop = float(cfg.stop_loss_pct if stop_pct is None else stop_pct)
+    tp = float(cfg.take_profit_pct if tp_pct is None else tp_pct)
+    arm = float(cfg.trail_arm_pct if arm_pct is None else arm_pct)
+    trail = float(cfg.trail_pct if trail_pct is None else trail_pct)
 
     if ret_pct <= -stop:
         return f"STOP-LOSS-{stop:g}PCT", st
@@ -455,11 +514,21 @@ def evaluate_exit(side: str, entry_price: float, price: float,
 # engine
 # --------------------------------------------------------------------------
 class AlphaCopyEngine(CopyRuleEngine):
-    """CopyRuleEngine + scoring/top-K + exit ladder + heat gate."""
+    """CopyRuleEngine + scoring/top-K + exit ladder + heat gate.
+
+    Upgraded (professional grade):
+      * VOLATILITY-NORMALIZED exits via demobot.volatility (falls back to
+        the fixed ladder while an asset's history is still thin);
+      * TRADE-QUALITY GATES (freshness / anti-cluster / fee-aware edge)
+        applied BEFORE the top-K cut so a gated-out candidate never eats a
+        scarce copy slot;
+      * FRACTIONAL KELLY-LITE sizing through the parent's size_pct_hook.
+    """
 
     def __init__(self, rules: CopyRules, store: CopySignalStore | None = None,
                  cfg: AlphaConfig | None = None,
-                 alpha_state_path: str | None = None):
+                 alpha_state_path: str | None = None,
+                 vol_state_path: str | None = None):
         super().__init__(rules, store)
         self.cfg = cfg or AlphaConfig()
         self.cfg.renormalize_weights()
@@ -474,22 +543,58 @@ class AlphaCopyEngine(CopyRuleEngine):
         self.confluence: dict[int, set[str]] = {}
         self._marks: dict[str, tuple[float, str]] = {}   # sym -> (px,status)
         self.last_heat_source = "copycat_alpha"
+        # ---- professional-grade additions (all additive/restart-safe) ----
+        self.volreg = VolRegistry(vol_state_path,
+                                  max_points=self.cfg.vol_min_price_points *
+                                  60) if self.cfg.vol_stops_enabled \
+            else None
+        self._sym_asset: dict[str, int] = {}             # sym -> assetId
+        self.asset_meta: dict[int, str] = {}             # assetId -> class
+        self._deciles: dict[tuple, float] = {}           # cand -> 0..1
+        self.size_pct_hook = self._kelly_size_pct \
+            if self.cfg.kelly_sizing_enabled else None
+
+    def set_asset_meta(self, mapping: dict) -> None:
+        """Inject assetId -> coarse class (from Centaur /assets fields
+        assetClass/resolvedAssetClass) for the anti-cluster gate.  Empty/
+        missing classes degrade to the 'unknown' cluster (gate still works,
+        just lumpier)."""
+        out: dict[int, str] = {}
+        for aid, label in (mapping or {}).items():
+            try:
+                key = int(aid)
+            except (TypeError, ValueError):
+                continue
+            txt = str(label or "").strip().lower()
+            out[key] = txt
+        self.asset_meta = out
 
     # ---------------------- book observation (per cycle) -------------------
     def observe_book(self, raw_book: dict | None,
                      positions: list) -> None:
         """Refresh confluence membership + freshest per-symbol Centaur
-        marks (only priceStatus == 'available' yields a usable mark)."""
+        marks (only priceStatus == 'available' yields a usable mark).
+        Also feeds the VolRegistry's per-asset price history and keeps the
+        symbol->assetId map the gates/brackets need."""
         self.confluence = extract_confluence_assets(raw_book)
+        now_ts = time.time()
         for p in positions:
             if not p.symbol() or p.current_price is None:
                 continue
+            if p.asset_id is not None:
+                self._sym_asset[p.symbol()] = int(p.asset_id)
+            if self.volreg is not None:
+                self.volreg.observe(
+                    p.asset_id, p.entry_price, p.current_price,
+                    _quoted_ts(p.quoted_at) or now_ts, p.price_status)
             prev = self._marks.get(p.symbol())
             if prev and _quoted_ts(prev[2]) > _quoted_ts(p.quoted_at):
                 continue          # keep a strictly fresher quote; ties update
             self._marks[p.symbol()] = (float(p.current_price),
                                        p.price_status or "",
                                        p.quoted_at or "")
+        if self.volreg is not None and self.volreg.path:
+            self.volreg.save()
 
     def mark(self, symbol: str) -> tuple[float, str] | None:
         got = self._marks.get(symbol)
@@ -500,6 +605,28 @@ class AlphaCopyEngine(CopyRuleEngine):
                 if v[1] == "available" and v[0] > 0}
 
     # ------------------------------- exits ---------------------------------
+    def dynamic_bracket(self, symbol: str) -> dict | None:
+        """Volatility-normalized exit bracket for one paper symbol, or None
+        when vol-stops are disabled / the asset lacks enough observed
+        history (caller then uses the fixed ladder)."""
+        if self.volreg is None:
+            return None
+        aid = self._sym_asset.get(symbol)
+        if aid is None:
+            return None
+        got = self.volreg.atr_proxy_pct(
+            aid, min_points=self.cfg.vol_min_price_points)
+        if not got:
+            return None
+        return vol_brackets(
+            got[0],
+            stop_cap_pct=self.cfg.vol_stop_cap_pct,
+            stop_floor_pct=self.cfg.vol_stop_floor_pct,
+            atr_multiple=self.cfg.vol_atr_multiple,
+            tp_multiple=self.cfg.vol_tp_multiple,
+            arm_multiple=self.cfg.vol_arm_multiple,
+            trail_multiple=self.cfg.vol_trail_multiple)
+
     def run_exits(self, broker, notifier=None, now: float | None = None,
                   marks: dict[str, float] | None = None) -> list:
         """Evaluate the ladder for EVERY open broker position each cycle.
@@ -520,9 +647,14 @@ class AlphaCopyEngine(CopyRuleEngine):
                 print(f"[COPYCAT-EXIT] HOLD asset={pos.symbol} "
                       f"price unavailable/stale (status={status})")
                 continue
-            reason, st = evaluate_exit(side, pos.entry_price, px,
-                                       pos.opened_ts, now, self.cfg,
-                                       self.tracker.get(pos.symbol))
+            brk = self.dynamic_bracket(pos.symbol)
+            reason, st = evaluate_exit(
+                side, pos.entry_price, px, pos.opened_ts, now, self.cfg,
+                self.tracker.get(pos.symbol),
+                stop_pct=None if brk is None else brk["stop_pct"],
+                tp_pct=None if brk is None else brk["tp_pct"],
+                arm_pct=None if brk is None else brk["arm_pct"],
+                trail_pct=None if brk is None else brk["trail_pct"])
             self.tracker.state[pos.symbol] = st
             if reason is None:
                 continue
@@ -530,10 +662,14 @@ class AlphaCopyEngine(CopyRuleEngine):
                                 "buy", abs(pos.qty), px, ts=now)
             ret_pct = (sign if pos.qty > 0 else -sign) * \
                 (px / pos.entry_price - 1.0) * 100.0
+            src = f"vol-ATR {brk['atr_pct']:.2f}%" if brk else "fixed ladder"
             dec = ExitDecision(pos.symbol, reason, px, pos.entry_price,
                                ret_pct, fill.qty,
-                               note="assumed fill @ Centaur currentPrice; "
-                                    "slippage logged vs realized later")
+                               note=f"bracket={src}; assumed fill @ Centaur "
+                                    "currentPrice; slippage vs realized "
+                                    "later")
+            self.tracker.record_exit(pos.symbol, now, reason, px,
+                                     pos.entry_price, ret_pct)
             self.tracker.clear(pos.symbol)      # clean slate for re-entry
             decisions.append(dec)
             line = dec.telegram_line()
@@ -543,6 +679,162 @@ class AlphaCopyEngine(CopyRuleEngine):
         if self.tracker.state:
             self.tracker.save()          # hw/arm survives daemon restarts
         return decisions
+
+    # ------------------------ trade-quality gates --------------------------
+    def cluster_of_asset(self, asset_id) -> str:
+        """Coarse exposure cluster: Centaur /assets resolvedAssetClass when
+        injected (set_asset_meta), else 'unknown' (all unlabeled assets are
+        one conservative bucket)."""
+        label = self.asset_meta.get(int(asset_id)) \
+            if self._aid_ok(asset_id) else ""
+        return label or "unknown"
+
+    @staticmethod
+    def _aid_ok(asset_id) -> bool:
+        try:
+            int(asset_id)
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    def same_day_cluster_counts(self, broker, now: float) -> dict[str, int]:
+        """Open paper positions grouped by cluster, aged <= the window."""
+        win_h = self.cfg.anti_cluster_same_day_window_h
+        counts: dict[str, int] = {}
+        for sym, pos in broker.positions.items():
+            if now - pos.opened_ts > win_h * 3600.0:
+                continue
+            counts[self.cluster_of_asset(self._sym_asset.get(sym))] = \
+                counts.get(self.cluster_of_asset(self._sym_asset.get(sym)),
+                           0) + 1
+        return counts
+
+    def cluster_pressure(self, asset_id, broker, now: float) -> int:
+        """How many same-cluster (same class OR return-correlated) entries
+        went live inside the window — the anti-cluster gate's denominator."""
+        counts = self.same_day_cluster_counts(broker, now)
+        my_cls = self.cluster_of_asset(asset_id)
+        n = counts.get(my_cls, 0)
+        thr = self.cfg.anti_cluster_corr_threshold
+        if self.volreg is not None and thr < 1.0:
+            mine = self.volreg.price_history(asset_id) \
+                if self._aid_ok(asset_id) else []
+            for sym in broker.positions:
+                other = self._sym_asset.get(sym)
+                if other is None or self.cluster_of_asset(other) == my_cls:
+                    continue
+                theirs = self.volreg.price_history(other)
+                if are_correlated(mine, theirs, threshold=thr):
+                    n += 1
+        return n
+
+    def quality_gates(self, pos, broker, now: float) -> tuple[bool, str]:
+        """All three PRO-grade entry gates; (True, 'ok') = copyable.
+
+        Order matters for explainability: freshness -> anti-cluster ->
+        fee-aware edge floor.  Every rejection returns a printable reason.
+        """
+        # (a) freshness: priceStatus available AND leader openedAt < 72h —
+        # follow fresh conviction, not stale bags carried at stale prices.
+        if not pos.tradable():
+            return False, (f"gate:freshness priceStatus="
+                           f"{pos.price_status!r} not available")
+        opened = parse_opened_at(pos.opened_at)
+        age_h = None if opened is None else (now - opened) / 3600.0
+        if age_h is None:
+            if self.cfg.gate_reject_unknown_age:
+                return False, "gate:freshness openedAt unparseable"
+            print(f"[COPYCAT-GATE] note {pos.symbol()}: openedAt unknown — "
+                  "age gate skipped (benefit of doubt)")
+        elif age_h >= self.cfg.gate_max_position_age_hours:
+            return False, (f"gate:freshness leader age {age_h:.1f}h >= "
+                           f"{self.cfg.gate_max_position_age_hours:g}h "
+                           "(stale bag)")
+        # (b) anti-cluster: cap correlated same-day entries
+        if self.cfg.anti_cluster_enabled and self._aid_ok(pos.asset_id):
+            pressure = self.cluster_pressure(pos.asset_id, broker, now)
+            if pressure + 1 > self.cfg.anti_cluster_max_same_day:
+                return False, (f"gate:cluster '{self.cluster_of_asset(pos.asset_id)}"
+                               f"' same-day entries {pressure} + this one > "
+                               f"{self.cfg.anti_cluster_max_same_day}")
+        # (c) fee-aware edge floor: estimated round-trip cost must be a
+        # minority stake in the reward distance or the trade is churn.
+        est, tp_dist = self.round_trip_cost_pct(pos, broker)
+        if tp_dist > 0 and est >= self.cfg.gate_fee_edge_fraction * tp_dist:
+            return False, (f"gate:fee-edge est RT cost {est:.3f}% >= "
+                           f"{self.cfg.gate_fee_edge_fraction:.0%} of tp "
+                           f"{tp_dist:.2f}%")
+        return True, "ok"
+
+    def round_trip_cost_pct(self, pos, broker) -> tuple[float, float]:
+        """(estimated round-trip cost %, tp distance %) for one candidate.
+
+        Cost = 2 legs of broker commission + spread proxy (half-spread;
+        Centaur shows a mid-ish currentPrice, so we cross it twice).
+        Reward distance = the tp bracket the position will actually be
+        judged against (vol-normalized when history allows).
+        """
+        fee_pct = max(0.0, float(getattr(broker, "fee_pct", 0.0))) * 100.0
+        est = 2.0 * fee_pct + max(0.0, self.cfg.gate_spread_proxy_pct)
+        brk = self.dynamic_bracket(pos.symbol())
+        tp_dist = self.cfg.take_profit_pct if brk is None else brk["tp_pct"]
+        return est, float(tp_dist)
+
+    # --------------------- fractional Kelly-lite sizing --------------------
+    def _kelly_size_pct(self, pos, _cn: int | None = None) -> float:
+        """size_pct = clamp(base * decile_mult * vol_mult, min, max).
+
+        decile_mult = 0.5 + decile_fraction (score rank this cycle, 0..1)
+        vol_mult    = clamp(reference_vol / asset_vol, lo, hi) — inverse-vol
+                      targeting against the registry's median ATR proxy;
+                      no vol data -> neutral 1.0.
+        Portfolio-heat safety is enforced separately by the parent's heat
+        governor (projected with the same pct), so size never sneaks past
+        the heat cap.
+        """
+        cfg = self.cfg
+        frac = self._deciles.get((pos.trader_id, pos.asset_id, pos.side),
+                                 0.5)
+        decile_mult = 0.5 + max(0.0, min(1.0, frac))
+        vol_mult = 1.0
+        if self.volreg is not None and self._aid_ok(pos.asset_id):
+            got = self.volreg.atr_proxy_pct(
+                pos.asset_id, min_points=cfg.vol_min_price_points)
+            ref = self.volreg.reference_vol_pct(
+                min_points=cfg.vol_min_price_points)
+            if got and got[1] == "price_history" and ref and got[0] > 0:
+                vol_mult = max(cfg.kelly_vol_lo,
+                               min(cfg.kelly_vol_hi, ref / got[0]))
+        raw = cfg.kelly_base_pct * decile_mult * vol_mult
+        return max(cfg.kelly_min_pct, min(cfg.kelly_max_pct, raw))
+
+    # ---------------------------- gate plumbing ----------------------------
+    def _apply_quality_gates(self, scored, broker, now: float):
+        """Filter the scored candidate list through the trade-quality
+        gates BEFORE the top-K cut; rejections are logged once each."""
+        kept = []
+        for score, pos in scored:
+            ok, why = self.quality_gates(pos, broker, now)
+            if ok:
+                kept.append((score, pos))
+            else:
+                print(f"[COPYCAT-GATE] skip trader={pos.trader_id} "
+                      f"asset={pos.symbol()}: {why}")
+        if len(kept) < len(scored):
+            print(f"[COPYCAT-GATE] {len(scored) - len(kept)} of "
+                  f"{len(scored)} candidates gated out; "
+                  f"{len(kept)} remain for top-K ranking")
+        return kept
+
+    def _assign_deciles(self, scored) -> None:
+        """Rank-held score percentile per candidate: best = 1.0, worst
+        ->0.0 (single candidate = full confidence).  Consumed by the
+        Kelly-lite sizing hook; recomputed every cycle."""
+        self._deciles = {}
+        n = len(scored)
+        for i, (_score, pos) in enumerate(scored):
+            frac = 1.0 if n <= 1 else 1.0 - i / (n - 1)
+            self._deciles[(pos.trader_id, pos.asset_id, pos.side)] = frac
 
     # ------------------------------ entries --------------------------------
     def ranked_candidates(self, positions: list, equity: float,
@@ -586,6 +878,8 @@ class AlphaCopyEngine(CopyRuleEngine):
             return exits
         if self.cfg.enabled:
             scored = self.ranked_candidates(positions, equity, now)
+            scored = self._apply_quality_gates(scored, broker, now)
+            self._assign_deciles(scored)
             if self.cfg.top_k > 0:
                 top = [p for _s, p in scored[:self.cfg.top_k]]
                 if len(scored) > len(top):
@@ -634,5 +928,8 @@ def make_engine(rules: CopyRules, store_path: str | None = None,
         return CopyRuleEngine(rules, store=store)
     alpha_state = os.path.join(state_dir or ".", "copycat_alpha.json") \
         if state_dir else None
+    vol_state = os.path.join(state_dir or ".", "copycat_vol.json") \
+        if state_dir else None
     return AlphaCopyEngine(rules, store=store, cfg=cfg,
-                           alpha_state_path=alpha_state)
+                           alpha_state_path=alpha_state,
+                           vol_state_path=vol_state)

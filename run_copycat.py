@@ -86,6 +86,13 @@ def run_cycle(client: CentaurClient, engine: CopyRuleEngine,
     observer = getattr(engine, "observe_book", None)
     if raw_book is not None and callable(observer):
         observer(raw_book, positions)
+    # feed the anti-cluster gate the /assets coarse class map (assetId ->
+    # resolvedAssetClass|assetClass); additive: older engines without the
+    # setter simply skip it
+    meta_inj = getattr(engine, "set_asset_meta", None)
+    if callable(meta_inj):
+        meta_inj({aid: m.cluster_label() for aid, m in
+                  getattr(client, "_symbols", {}).items()})
 
     actions = engine.process(positions, broker, notifier=notifier,
                              confluence_idx=engine.parse_confluence(

@@ -2302,6 +2302,210 @@ def test_centaur_feed_cached_memoizes_slow_endpoint_within_ttl():
     assert c.request_count == 1                          # no second network hit
 
 
+# ===========================================================================
+# VOLATILITY MODULE — per-asset ATR-proxy + vol-normalized brackets
+# ===========================================================================
+from demobot.volatility import (VolRegistry, are_correlated,  # noqa: E402
+                                mean_abs_return_pct, pearson,
+                                returns_of, vol_brackets)
+
+
+def test_vol_returns_of_basic_and_garbage_rows():
+    rets = returns_of([100.0, 110.0, 99.0])
+    assert abs(rets[0] - 0.10) < 1e-12
+    assert abs(rets[1] - (99.0 / 110.0 - 1.0)) < 1e-12
+    assert returns_of([]) == [] and returns_of([100.0]) == []
+    # pairing is ADJACENCY-based: a degenerate element severs the interval
+    # around it (100->110 survives; 110->0 / -5->121 do not)
+    got = returns_of([100.0, 110.0, 0, -5, 121.0])
+    assert [round(r, 6) for r in got] == [0.1]
+
+
+def test_vol_mean_abs_return_pct_hand_computed():
+    # 100->110 (+10%), 110->90 (-18.1818...%), 90->100 (+11.1111...%)
+    val = mean_abs_return_pct([100.0, 110.0, 90.0, 100.0])
+    manual = (0.10 + 20.0 / 110.0 + 10.0 / 90.0) / 3.0 * 100.0
+    assert abs(val - manual) < 1e-9
+    assert mean_abs_return_pct([100.0]) is None
+    assert mean_abs_return_pct([]) is None
+    # uniform +10% multiplicative walk -> exactly 10%
+    seq, px = [], 100.0
+    for _ in range(5):
+        seq.append(px)
+        px *= 1.1
+    assert abs(mean_abs_return_pct(seq) - 10.0) < 1e-9
+
+
+def test_vol_brackets_formula_atr_widths():
+    b = vol_brackets(2.0)      # 1.5*2 = 3% stop -> classic proportions
+    assert abs(b["stop_pct"] - 3.0) < 1e-12
+    assert abs(b["tp_pct"] - 6.0) < 1e-12
+    assert abs(b["arm_pct"] - 3.0) < 1e-12      # arm at +1x stop distance
+    assert abs(b["trail_pct"] - 1.5) < 1e-12    # trail 0.5x stop distance
+    assert abs(b["atr_pct"] - 2.0) < 1e-12
+
+
+def test_vol_brackets_cap_at_eight_percent():
+    b = vol_brackets(10.0)     # 1.5*10 = 15% would run away; cap 8%
+    assert abs(b["stop_pct"] - 8.0) < 1e-12
+    assert abs(b["tp_pct"] - 16.0) < 1e-12
+    assert abs(vol_brackets(100.0)["stop_pct"] - 8.0) < 1e-12
+
+
+def test_vol_brackets_floor_one_percent():
+    b = vol_brackets(0.2)      # 1.5*0.2 = 0.3% is quote-noise territory
+    assert abs(b["stop_pct"] - 1.0) < 1e-12
+    assert abs(b["trail_pct"] - 0.5) < 1e-12
+
+
+def test_vol_brackets_degenerate_inputs_return_none():
+    assert vol_brackets(None) is None
+    assert vol_brackets(0.0) is None
+    assert vol_brackets(-1.0) is None
+    assert vol_brackets("nan-ish") is None
+    # cap below floor is repaired (floor wins), never inverted
+    b = vol_brackets(1.0, stop_cap_pct=0.2, stop_floor_pct=1.0)
+    assert abs(b["stop_pct"] - 1.0) < 1e-12
+
+
+def test_vol_registry_observe_accumulates_history():
+    vr = VolRegistry()
+    for i in range(5):
+        vr.observe(7, 100.0, 100.0 + i, ts=1000.0 + i, price_status="available")
+    hist = vr.price_history(7)
+    assert hist[-1] == 104.0 and len(hist) == 5
+    got = vr.atr_proxy_pct(7)
+    assert got is not None and got[1] == "price_history"
+    manual = (0.01 + 1 / 101 + 1 / 102 + 1 / 103) / 4 * 100.0
+    assert abs(got[0] - manual) < 1e-9      # steps of ~1% compounding
+
+
+def test_vol_registry_ignores_stale_quotes_and_bad_numbers():
+    vr = VolRegistry()
+    vr.observe(7, 100.0, 101.0, ts=1.0, price_status="stale")
+    assert vr.price_history(7) == []
+    vr.observe(7, 100.0, 101.0, ts=1.0, price_status="AVAILABLE")  # case-insensitive
+    assert vr.price_history(7) == [101.0]
+    vr.observe("junk", 100.0, 101.0, ts=1.0)
+    vr.observe(None, 100.0, 101.0, ts=1.0)
+    vr.observe(8, 0.0, 101.0, ts=1.0)          # degenerate prices
+    vr.observe(9, 100.0, 101.0, ts=0.0)        # degenerate ts
+    assert set(vr.assets) == {"7"}
+
+
+def test_vol_registry_atr_proxy_falls_back_to_open_moves():
+    vr = VolRegistry()
+    for i in range(4):         # only ONE price point but several moves
+        vr.observe(11, 100.0, 100.0 + (i % 2) * 3.0, ts=1.0)
+    got = vr.atr_proxy_pct(11)
+    assert got is not None and got[1] == "open_moves"
+    assert got[0] > 0
+    assert vr.atr_proxy_pct(404) is None       # unknown asset
+    assert vr.atr_proxy_pct(None) is None
+
+
+def test_vol_registry_insufficient_samples_return_none():
+    vr = VolRegistry()
+    vr.observe(12, 100.0, 101.0, ts=1.0)
+    vr.observe(12, 100.0, 102.0, ts=2.0)
+    vr.observe(12, 100.0, 103.0, ts=3.0)       # 3 points < min 4
+    assert vr.atr_proxy_pct(12, min_points=4) is None
+    assert vr.atr_proxy_pct(12, min_points=3) is not None
+
+
+def test_vol_registry_persistence_roundtrip_and_corruption():
+    import tempfile
+    path = tempfile.mktemp(suffix=".json")
+    vr = VolRegistry(path)
+    for i in range(6):
+        vr.observe(21, 100.0, 100.0 + i * 0.5, ts=100.0 + i)
+    vr.save()
+    vr2 = VolRegistry(path)
+    assert vr2.price_history(21) == vr.price_history(21)
+    assert vr2.atr_proxy_pct(21)[0] == vr.atr_proxy_pct(21)[0]
+    # v1-alpha-era file without 'assets' or exits pollution loads clean
+    with open(path, "w") as f:
+        f.write("{broken json")
+    assert VolRegistry(path).assets == {}
+    import os
+    os.remove(path)
+
+
+def test_vol_pearson_hand_values():
+    xs = [1, 2, 3, 4, 5]
+    assert abs(pearson(xs, [2, 4, 6, 8, 10]) - 1.0) < 1e-12
+    assert abs(pearson(xs, [-1, -2, -3, -4, -5]) + 1.0) < 1e-12
+    assert abs(pearson([1, 2], [1, 2, 3]) - 1.0) < 1e-12   # zip truncates
+    assert pearson([1], [1]) is None                     # n<2
+    assert pearson([5, 5, 5], [1, 2, 3]) is None         # zero variance
+    assert pearson([], []) is None
+
+
+def test_vol_correlated_threshold_and_short_history_fails_open():
+    import random
+    rng = random.Random(7)
+    base = [100.0]
+    for _ in range(20):
+        base.append(base[-1] * (1 + rng.uniform(-0.01, 0.01)))
+    twin = [p * 1.05 for p in base]                 # perfect corr
+    anti = [p * (1 if i % 2 else -1) * 0.001 + 100 for i, p in
+            enumerate(base)]
+    assert are_correlated(base, twin, threshold=0.85) is True
+    assert are_correlated(base, anti, threshold=0.85) is False
+    # shorter than min_points -> fail OPEN (no correlation evidence)
+    assert are_correlated(base[:5], twin[:5], threshold=0.85) is False
+    assert are_correlated([], [], threshold=0.85) is False
+
+
+def test_alpha_exit_bracket_vol_normalized_when_history_known():
+    # fresh positions here keep the FIXED ladder (registry seeded below is
+    # bound to a DIFFERENT asset) — and the paired one rides the vol bracket
+    eng = _aeng(AlphaConfig(top_k=3))
+    eng._sym_asset["V1-PAPER"] = 999
+    for i in range(6):                       # ATR proxy ~1% -> stop 1.5%
+        eng.volreg.observe(999, 100.0, 100.0 + i, ts=(i + 1) * 10.0,
+                           price_status="available")
+    brk = eng.dynamic_bracket("V1-PAPER")
+    # 6 price points (100..105) -> 5 adjacent returns, each = 1/divisor
+    manual_atr = (0.01 + 1 / 101 + 1 / 102 + 1 / 103 + 1 / 104) / 5 * 100.0
+    assert brk is not None
+    assert abs(brk["stop_pct"] - 1.5 * manual_atr) < 1e-9
+    assert eng.dynamic_bracket("UNKNOWN-PAPER") is None
+    # -1.7% price move: fixed ladder (-3%) would HOLD, vol bracket exits
+    entry, cur = 100.0, 98.3
+    reason_fixed, _ = evaluate_exit("long", entry, cur, _ANOW, _ANOW,
+                                    _ACFG, {"armed": False, "hw": 0.0})
+    assert reason_fixed is None
+    reason_vol, _ = evaluate_exit(
+        "long", entry, cur, _ANOW, _ANOW, _ACFG, {"armed": False, "hw": 0.0},
+        stop_pct=brk["stop_pct"])
+    assert reason_vol is not None and reason_vol.startswith("STOP-LOSS-")
+    assert reason_vol != "STOP-LOSS-3PCT"   # NOT the fixed width
+
+
+def test_alpha_engine_exit_records_audit_trail_additive_schema():
+    import tempfile, json as _json
+    tpath = tempfile.mktemp(suffix=".json")
+    eng = _aeng(AlphaConfig(top_k=3), )
+    eng.tracker = AlphaExitTracker(tpath)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("S700-PAPER", "buy", 1.0, 100.0, ts=_ANOW)
+    eng._marks = {"S700-PAPER": (96.0, "available", None)}
+    decs = eng.run_exits(b, notifier=None, now=_ANOW + 60)
+    assert len(decs) == 1
+    eng.tracker.save()
+    raw = _json.load(open(tpath))
+    assert set(raw) >= {"version", "positions", "exits"}
+    assert len(raw["exits"]) == 1
+    ex = raw["exits"][0]
+    assert ex["symbol"] == "S700-PAPER" and ex["ret_pct"] < 0
+    assert ex["fill_assumed"] is True
+    # reload preserves the audit trail (additive round-trip)
+    assert len(AlphaExitTracker(tpath).exits) == 1
+    import os
+    os.remove(tpath)
+
+
 def run_all():
     failures = 0
     skipped = 0

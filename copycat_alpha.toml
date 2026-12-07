@@ -47,3 +47,85 @@ flat_band_pct = 0.5        # |unrealized %| <= this counts as "flat"
 # demobot.risk.PORTFOLIO_HEAT_CAP), ITS value wins and this default is
 # ignored; see resolve_heat_cap().
 portfolio_heat_cap = 0.35
+
+# ---------------------------------------------------------------------------
+# VOLATILITY-NORMALIZED EXITS (demobot/volatility.py)
+# ---------------------------------------------------------------------------
+# Fixes the fixed-bracket weakness: a -3% stop on a high-beta asset is a
+# noise trip; on a sleepy ETF it leaves profit on the table.  For each
+# asset we accumulate its Centaur currentPrice history in
+# state/copycat_vol.json (NEW file; nothing else touches state/) and derive
+# an ATR proxy = mean absolute return between successive AVAILABLE-priced
+# observations.  Assets with enough history get:
+#
+#   stop_distance = clamp(1.5 * ATRproxy, vol_stop_floor_pct,
+#                         vol_stop_cap_pct)
+#                     # literal form of "stop = max(-1.5*ATR, -8%)"
+#   tp_distance   = 2.0 * stop_distance
+#   trail arm     = 1.0 * stop_distance   (asymmetric: arms earlier than
+#                                          the old fixed +3%)
+#   trail width   = 0.5 * stop_distance   (...but locks in sooner)
+#
+# Assets with thin/no history keep the FIXED ladder above — graceful
+# fallback, zero behavioral surprise on cold start.
+[volatility]
+vol_stops_enabled = true
+vol_atr_multiple = 1.5    # stop = 1.5 x ATR proxy
+vol_stop_cap_pct = 8.0    # ...capped at 8% ("max(-1.5*ATR, -8%)")
+vol_stop_floor_pct = 1.0  # never tighter than 1% (5-min-quote noise guard)
+vol_tp_multiple = 2.0     # reward = 2x risk
+vol_arm_multiple = 1.0    # trail arms at +1x stop distance
+vol_trail_multiple = 0.5  # trail = 0.5x stop distance under high-water
+vol_min_price_points = 4  # minimum observed prices before brackets go live
+
+# ---------------------------------------------------------------------------
+# TRADE-QUALITY GATES (applied BEFORE the top-K cut)
+# ---------------------------------------------------------------------------
+# Gate (a) FRESHNESS — follow fresh conviction, not stale bags:
+#   require priceStatus == "available" (unchanged) AND the leader's own
+#   position age (openedAt) < gate_max_position_age_hours.  A leader who
+#   opened the trade 6 days ago has no fresh signal; we would just inherit
+#   their entry price risk.  openedAt unparseable -> benefit of doubt
+#   (flip gate_reject_unknown_age for strictness).
+# Gate (b) ANTI-CLUSTER — max 2 correlated same-day entries:
+#   exposure cluster = Centaur /assets resolvedAssetClass (falls back to
+#   assetClass, else "unknown"); assets of DIFFERENT classes whose return
+#   histories (VolRegistry) correlate >= anti_cluster_corr_threshold count
+#   as the SAME cluster.  An entry is skipped when same-day entries in its
+#   cluster + this one would exceed anti_cluster_max_same_day.
+# Gate (c) FEE-AWARE EDGE FLOOR — no churn:
+#   est_round_trip_cost_pct = 2 * broker commission + spread proxy
+#   (gate_spread_proxy_pct).  Entry requires
+#   est < gate_fee_edge_fraction * tp_distance (the bracket the position
+#   will ACTUALLY be judged against — vol-normalized when available).
+#   With the default 0.1% commission legs: 0.45% RT vs 40% of a 6% tp =
+#   2.4% allowed -> normal trades pass; tiny-bracket high-fee churn dies.
+[quality_gates]
+gate_max_position_age_hours = 72.0
+gate_reject_unknown_age = false
+anti_cluster_enabled = true
+anti_cluster_max_same_day = 2
+anti_cluster_same_day_window_h = 24.0
+anti_cluster_corr_threshold = 0.85
+gate_fee_edge_fraction = 0.40
+gate_spread_proxy_pct = 0.25
+
+# ---------------------------------------------------------------------------
+# FRACTIONAL KELLY-LITE SIZING
+# ---------------------------------------------------------------------------
+# size_pct = clamp(kelly_base_pct * decile_mult * vol_mult,
+#                  kelly_min_pct, kelly_max_pct)
+#   decile_mult = 0.5 + rank_fraction   (candidate's score rank this cycle,
+#                                         best=1.0 -> mult in [0.5, 1.5])
+#   vol_mult    = clamp(reference_vol / asset_vol, kelly_vol_lo,
+#                       kelly_vol_hi)  (inverse-vol targeting vs the
+#                         registry's median ATR proxy; no data -> 1.0)
+# Never exceeds the heat cap: the heat governor projects the ENTRY with the
+# same pct before ordering (see CopyRuleEngine.process).
+[sizing]
+kelly_sizing_enabled = true
+kelly_base_pct = 1.0      # anchor: 1% of equity
+kelly_min_pct = 0.5       # floor for the worst-decile calm-vol combo
+kelly_max_pct = 3.0       # ceiling regardless of conv/vol boosters
+kelly_vol_lo = 0.5
+kelly_vol_hi = 2.0
