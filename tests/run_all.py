@@ -2979,6 +2979,480 @@ def test_pnl_v2_build_report_flags_shadow_fills_and_persists_shape():
     assert "closed_trades" not in rep and "trades" in rep["summary"]
 
 
+# ===========================================================================
+# P2 CARRY-HARVESTER — funding scanner + paper carry state machine +
+# fleet-member interface. ALL OFFLINE: Binance fixtures mirror the REAL
+# payload shape probed 2026-12-07 (premiumIndex: markPrice/indexPrice/
+# lastFundingRate strings; exchangeInfo: symbols[] w/ contractType+status).
+# ===========================================================================
+from demobot.carry_scanner import (CarOpportunity, CarryScanError,  # noqa
+                                   annualize_pct, fetch_universe,
+                                   funding_history, is_tradeable_perp,
+                                   mean_rate_8h, projected_rate_8h,
+                                   scan_top)
+from demobot.carry_bot import CarryBot, CarryStateError  # noqa
+from demobot.fleet_member import FleetMemberMixin  # noqa
+
+
+def _hx(exch_rows=None, prem_rows=None):
+    """Offline fetch stand-in shaped like the real Binance endpoints."""
+    exch = {"symbols": exch_rows if exch_rows is not None else [
+        {"symbol": "BTCUSDT", "contractType": "PERPETUAL",
+         "status": "TRADING", "quoteAsset": "USDT"},
+        {"symbol": "ETHUSDT", "contractType": "PERPETUAL",
+         "status": "TRADING", "quoteAsset": "USDT"},
+        {"symbol": "FATYIELDUSDT", "contractType": "PERPETUAL",
+         "status": "TRADING", "quoteAsset": "USDT"},
+        {"symbol": "FATTERUSDC", "contractType": "PERPETUAL",
+         "status": "TRADING", "quoteAsset": "USDC"},
+        # noise the scanner must drop:
+        {"symbol": "BTCUPUSDT", "contractType": "PERPETUAL",
+         "status": "TRADING", "quoteAsset": "USDT"},      # leveraged stem
+        {"symbol": "ETHUSDT_270326", "contractType": "CURRENT_QUARTER",
+         "status": "TRADING", "quoteAsset": "USDT"},      # dated delivery
+        {"symbol": "DEADUSDT", "contractType": "PERPETUAL",
+         "status": "SETTLING", "quoteAsset": "USDT"},     # not trading
+    ]}
+    prem = prem_rows if prem_rows is not None else [
+        {"symbol": "FATTERUSDC", "markPrice": "101.0", "indexPrice": "100.0",
+         "lastFundingRate": "0.00060"},                  # 65.7%/yr ann
+        {"symbol": "FATYIELDUSDT", "markPrice": "10.05",
+         "indexPrice": "10.00", "lastFundingRate": "0.00040"},  # 43.8%/yr
+        {"symbol": "BTCUSDT", "markPrice": "47000.5", "indexPrice": "47000.0",
+         "lastFundingRate": "0.00010"},                  # 10.95%/yr
+        {"symbol": "ETHUSDT", "markPrice": "2400.0", "indexPrice": "2400.5",
+         "lastFundingRate": "-0.00005"},
+        {"symbol": "BTCUPUSDT", "markPrice": "5", "indexPrice": "5",
+         "lastFundingRate": "0.01000"},                  # filtered by universe
+        {"symbol": "ETHUSDT_270326", "markPrice": "1", "indexPrice": "1",
+         "lastFundingRate": "0.90000"},                  # filtered by universe
+    ]
+
+    def fetch(path, params=None):
+        if path == "/fapi/v1/exchangeInfo":
+            return exch
+        return prem
+    return fetch
+
+
+def test_carry_lev_token_and_wrap_detection():
+    assert is_tradeable_perp("BTCUSDT")
+    assert is_tradeable_perp("BTCUSDC")            # USDC perps are legit
+    assert is_tradeable_perp("1000PEPEUSDT")       # standard perp, not lev
+    assert not is_tradeable_perp("BTCUPUSDT")      # leveraged token stem
+    assert not is_tradeable_perp("ETHDOWNUSDC")
+    assert not is_tradeable_perp("DOgebullUSDT")
+    assert not is_tradeable_perp("XYZBEARUSDT")
+    assert not is_tradeable_perp("ETHUSDT_270326")  # dated wrap
+    assert not is_tradeable_perp("")
+    assert not is_tradeable_perp(None)
+
+
+def test_carry_annualization_math_exact():
+    assert abs(annualize_pct(0.0001) - 10.95) < 1e-9   # 0.01%/8h * 1095
+    assert abs(annualize_pct(-0.00005) + 5.475) < 1e-9
+    assert annualize_pct(0.0) == 0.0
+    # round trip: 3 intervals/day * 365 days
+    assert abs(annualize_pct(1 / 1095) - 100.0) < 1e-6
+
+
+def test_carry_scanner_universe_paging_filters_non_perps():
+    uni = fetch_universe(_hx())
+    syms = {u["symbol"] for u in uni}
+    assert syms == {"BTCUSDT", "ETHUSDT", "FATYIELDUSDT", "FATTERUSDC"}
+    assert all(u["quote"] in ("USDT", "USDC") for u in uni)
+
+
+def test_carry_scanner_ranks_top_by_annualized_funding():
+    top = scan_top(min_yield_pct=8.0, limit=10, fetch=_hx())
+    pairs = [o.pair for o in top]
+    assert pairs[0] == "FATTERUSDC" and pairs[1] == "FATYIELDUSDT" \
+        and pairs[2] == "BTCUSDT", pairs
+    # leveraged/dated/settling rows never survive the universe intersection
+    assert not any("_" in p or p.endswith("UPUSDT") for p in pairs)
+    rates = [o.funding_8h_annualized_pct for o in top]
+    assert rates == sorted(rates, reverse=True)
+    # yield floor + limit respected
+    assert all(r >= 8.0 for r in rates)
+    assert scan_top(min_yield_pct=8.0, limit=2, fetch=_hx()) == top[:2]
+    assert scan_top(min_yield_pct=90.0, limit=10, fetch=_hx()) == []
+
+
+def test_carry_scanner_opportunity_fields_and_basis():
+    top = scan_top(min_yield_pct=0.0, limit=5, fetch=_hx())
+    fattest = [o for o in top if o.pair == "FATTERUSDC"][0]
+    assert isinstance(fattest, CarOpportunity)
+    assert abs(fattest.rate_8h_pct - 0.06) < 1e-9          # 0.00060 -> %
+    assert abs(fattest.basis_pct - 1.0) < 1e-9             # 101 vs 100 mark
+    assert fattest.mark == 101.0
+    # 8h rate annualizes consistently: 0.06 * 1095 = 65.7
+    assert abs(fattest.funding_8h_annualized_pct - 65.7) < 1e-9
+    assert "USDC" in fattest.capacity_note
+    assert dict(sorted(fattest.as_dict().items()))  # JSON-serializable shape
+
+
+def test_carry_scanner_blocked_451_raises_informative():
+    def blocked(path, params=None):
+        raise CarryScanError("Binance futures /fapi/v1/premiumIndex BLOCKED "
+                             "(HTTP 451): geo-restricted or WAF-denied")
+    try:
+        scan_top(fetch=blocked)
+        raise RuntimeError("expected CarryScanError")
+    except CarryScanError as e:
+        msg = str(e)
+        assert "451" in msg and "BLOCKED" in msg, msg
+
+
+def test_carry_funding_history_projection_and_mean_offline():
+    hist = [{"fundingRate": "0.00010"}, {"fundingRate": "0.00020"},
+            {"fundingRate": "0.00040"}]
+    assert abs(mean_rate_8h(hist) - 0.0002333333) < 1e-7
+    assert mean_rate_8h([]) is None
+    assert mean_rate_8h([{"fundingRate": "junk"}]) is None
+    # weighted projection: weights 1,1,2 over (.0001,.0002,.0004) -> .000275
+    def fetch(path, params=None):
+        if "fundingRate" in path:
+            return hist
+        return hist
+    proj = projected_rate_8h("BTCUSDT", lookback=3, fetch=fetch)
+    assert abs(proj - 0.000275) < 1e-9, proj
+
+
+_CBTMP = None            # patched per-test via tempfile (no module state)
+
+
+def _cb(pair="FATYIELDUSDT", tmp="/tmp/carry-unittest", **kw):
+    return CarryBot(pair, state_dir=tmp, **kw)
+
+
+def test_carry_bot_accrual_hand_computed():
+    b = _cb()
+    assert b.state == "FLAT" and b.legs_total_bps == 4 * 2 + 2
+    b.open(mark=10.05, basis_pct=0.5)
+    assert b.state == "OPEN"
+    # THE canonical figure: 0.02%/8h on $100 = $0.02 per interval
+    got = b.accrue(0.02, eight_hours=1)
+    assert abs(got - 0.02) < 1e-12, got
+    assert abs(b.unclaimed - 0.02) < 1e-12
+    got3 = b.accrue(0.02, eight_hours=3)
+    assert abs(got3 - 0.06) < 1e-12
+    assert abs(b.unclaimed - 0.08) < 1e-12 and b.intervals_open == 4
+    b.reset_to_flat()
+
+
+def test_carry_bot_cost_math_exact_roundtrip():
+    b = _cb(tmp="/tmp/carry-unittest-cost")
+    entry = b.open(mark=100.0, basis_pct=0.25)
+    # 4 legs * 2 bps + 2 bps slippage = 10 bps of $100 = $0.10 exactly
+    assert entry["entry_cost_bps"] == 10.0
+    assert abs(entry["entry_cost"] - 0.10) < 1e-12
+    b.accrue(0.02)                                   # +$0.02
+    done = b.close(mark=99.8)
+    assert abs(done["exit_cost"] - 0.10) < 1e-12     # 4-leg exit bill
+    assert abs(done["accrued_claimed"] - 0.02) < 1e-12
+    assert abs(done["realized_net"] - (0.02 - 0.10 - 0.10)) < 1e-12
+    assert abs(b.realized_net_total - (-0.18)) < 1e-12
+    assert b.state == "ROTATING" and b.unclaimed == 0.0
+    # scaling is linear in capital: $10k pays $10 per side
+    b2 = _cb(tmp="/tmp/carry-unittest-cost", capital=10_000)
+    assert abs(b2.open()["entry_cost"] - 10.0) < 1e-9
+    b2.reset_to_flat()
+
+
+def test_carry_bot_flip_streak_logic():
+    b = _cb(tmp="/tmp/carry-unittest-flip")
+    b.open()
+    assert b.should_exit(0.01) is None               # positive: no exit
+    assert b.should_exit(-0.001) is None             # 1st negative: hold
+    reason = b.should_exit(-0.002)                   # 2nd consecutive: EXIT
+    assert reason == "FUNDING-FLIP", reason
+    # fresh bot, one negative then recovery RESETS the streak
+    b2 = _cb(tmp="/tmp/carry-unittest-flip2")
+    b2.open()
+    assert b2.should_exit(-0.01) is None
+    assert b2.neg_streak == 1
+    assert b2.should_exit(0.005) is None
+    assert b2.neg_streak == 0                        # recovered
+    assert b2.should_exit(-0.001) is None            # needs 2 fresh negs
+    assert b2.should_exit(-0.001) == "FUNDING-FLIP"
+
+
+def test_carry_bot_basis_deterioration_exit():
+    b = _cb(tmp="/tmp/carry-unittest-basis")
+    b.open(basis_pct=20.0)                           # entered at +20% premium
+    assert b.should_exit(0.01, basis_now_pct=10.0,
+                         basis_worse_bps=15.0) is None   # -10 < 15: hold
+    reason = b.should_exit(0.01, basis_now_pct=4.0,
+                           basis_worse_bps=15.0)         # collapsed 16 > 15
+    assert reason == "BASIS-WORSE", reason
+
+
+def test_carry_bot_rotation_gate_vs_full_cost_bill():
+    b = _cb(tmp="/tmp/carry-unittest-rot")
+    b.open()
+    b.accrue(0.05)                                   # current yield 0.05%/8h
+    b.current_rate_8h_pct = 0.05
+    # FULL round trip = exit 10bps + entry 10bps = 20 bps = $0.20 per $100.
+    # Candidate 0.055%/8h over 90 intervals: gain = .005%*100*90/100 = $0.45
+    # -> benefit $0.45 - $0.20 = $0.25 > 0: rotate.
+    assert b.should_rotate(0.055, intervals=90) is True
+    assert abs(b.rotation_benefit(0.055, intervals=90) - 0.25) < 1e-9
+    # tiny improvement (0.0505%/8h): gain $0.045 < $0.20 bill -> SIT TIGHT
+    assert b.should_rotate(0.0505, intervals=90) is False
+    assert b.rotation_benefit(0.0505, intervals=90) < 0
+    # shorter horizon makes the same gap reject too (costs amortize slowly)
+    assert b.should_rotate(0.06, intervals=20) is False
+    b.reset_to_flat()
+
+
+def test_carry_bot_state_machine_transitions_and_errors():
+    b = _cb(tmp="/tmp/carry-unittest-sm")
+    try:
+        b.accrue(0.01)
+        raise RuntimeError("expected CarryStateError from FLAT")
+    except CarryStateError:
+        pass
+    try:
+        b.close()
+        raise RuntimeError("expected CarryStateError on FLAT close")
+    except CarryStateError:
+        pass
+    b.open()
+    try:
+        b.open()                                     # double-open illegal
+        raise RuntimeError("expected CarryStateError on OPEN open")
+    except CarryStateError:
+        pass
+    b.accrue(0.02)
+    b.close()                                        # OPEN -> ROTATING
+    assert b.state == "ROTATING"
+    b.open()                                         # ROTATING -> OPEN: legal
+    assert b.state == "OPEN"
+    b.reset_to_flat()
+    assert b.state == "FLAT"
+    try:
+        CarryBot("X", capital=0, state_dir="/tmp/carry-unittest-sm")
+        raise RuntimeError("expected ValueError for zero capital")
+    except ValueError:
+        pass
+
+
+def test_carry_bot_state_persists_atomically_and_reloads():
+    import os
+    import tempfile as tf
+    d = tf.mkdtemp(prefix="carry-json-")
+    b = CarryBot("FATYIELDUSDT", state_dir=d)
+    b.open(mark=10.05, basis_pct=0.4)
+    b.accrue(0.02, 2)
+    b.close()
+    path = os.path.join(d, "carry_FATYIELDUSDT.json")
+    raw = json.load(open(path))
+    assert raw["state"] == "ROTATING" and len(raw["turns"]) == 1
+    assert abs(raw["realized_net_total"] - (0.04 - 0.20)) < 1e-9
+    # atomic discipline: no .tmp litter survives the write
+    assert not os.path.exists(path + ".tmp") or \
+        not [p for p in os.listdir(d) if p.endswith(".tmp")]
+    b2 = CarryBot.load("fatyieldusdt", state_dir=d)   # case-insensitive path
+    assert b2.state == "ROTATING" and b2.pair == "FATYIELDUSDT"
+    assert abs(b2.realized_net_total - b.realized_net_total) < 1e-12
+    assert abs(b2.accrued_total - 0.04) < 1e-12
+    assert b2.costs == {"leg_bps": 2.0, "legs": 4, "slippage_bps": 2.0}
+    # second turn compounds the lifetime ledger
+    b2.open()
+    b2.accrue(0.03)
+    b2.close()
+    b3 = CarryBot.load("FATYIELDUSDT", state_dir=d)
+    assert len(b3.turns) == 2
+    assert abs(b3.realized_net_total -
+               ((0.04 - 0.20) + (0.03 - 0.20))) < 1e-9
+    assert abs(b3.accrued_total - 0.07) < 1e-9
+
+
+def test_carry_bot_summary_and_guards_contract():
+    b = _cb(tmp="/tmp/carry-unittest-sum")
+    s = b.summary()
+    assert "[FATYIELDUSDT]" in s and "FLAT" in s
+    # capital cap doctrine: default $100 (fleet principle #1)
+    assert b.capital == 100.0
+    b2 = _cb(tmp="/tmp/x", capital=50)
+    assert abs(b2._cash_cost(b2.entry_cost_bps) - 0.05) < 1e-12
+
+
+# --------------------------------------------------------------------------
+# FleetMemberMixin — standardized probes for the (LATER) FleetCommander
+# --------------------------------------------------------------------------
+class _DummyMember(FleetMemberMixin):
+    member_id = "carry/fatyield"
+
+    def __init__(self):
+        self.capital = 100.0
+        self.realized_net_total = -0.18
+        self.state = "OPEN"
+
+    def kill_switch_check(self):
+        return True, ""
+
+
+class _DeadMember(FleetMemberMixin):
+    def kill_switch_check(self):
+        return False, "funding flipped 3 intervals"
+
+
+def test_fleet_member_probes_standard_shape():
+    m = _DummyMember()
+    assert m.name() == "carry/fatyield"
+    snap = m.equity_snapshot()
+    assert snap == {"member": "carry/fatyield", "equity": 100.0,
+                    "realized_net": -0.18, "state": "OPEN"}
+    assert json.dumps(snap)                          # JSON-safe primitives
+    alive, why = m.kill_switch_check()
+    assert alive is True and why == ""
+
+
+def test_fleet_member_defaults_and_kill_switch_false_reason():
+    bare = FleetMemberMixin()
+    assert bare.name() == "FleetMemberMixin"          # class-name fallback
+    assert bare.equity_snapshot()["equity"] == 0.0     # never raises
+    assert bare.equity_snapshot()["member"] == "FleetMemberMixin"
+    dead = _DeadMember()
+    alive, why = dead.kill_switch_check()
+    assert alive is False and "funding" in why
+    # unnamed member falls back to its concrete class name
+    assert _DeadMember().name() == "_DeadMember"
+
+
+# ===========================================================================
+# MR-FARM MODULE — regime-filtered BB(20,2) mean-reversion bot (P1)
+# ===========================================================================
+from demobot.mr_farm import MrFarmBot, fee_gate_ok   # noqa: E402
+
+_MR_DIP = [100.0] * 19 + [90.0]     # window mean = 1990/20 = 99.5;
+#   deviations: +0.5 x19, -9.5 -> pop-var = (19*0.25 + 90.25)/20 = 95/20 = 4.75
+#   sd = sqrt(4.75) ~ 2.179449; z = (90-99.5)/sd = -4.358899 (<= -2: armed)
+#   bw = 4*sd = 8.717798; dist-to-mid = 9.5; RT friction 12bps on 90 = 0.108
+#   vs gate allowance 0.4*9.5 = 3.8 -> entry allowed.
+
+
+def test_mr_bands_and_z_hand_computed():
+    b = MrFarmBot("BT1USDT")
+    b.cycle(_MR_DIP)
+    bd = b.last_bands
+    assert abs(bd["mid"] - 99.5) < 1e-12
+    assert abs(bd["sd"] - math.sqrt(4.75)) < 1e-12
+    assert abs(bd["upper"] - (99.5 + 2 * math.sqrt(4.75))) < 1e-12
+    assert abs(bd["lower"] - (99.5 - 2 * math.sqrt(4.75))) < 1e-12
+    assert abs(bd["bw"] - 4 * math.sqrt(4.75)) < 1e-12
+    assert abs(b.last_z - (90.0 - 99.5) / math.sqrt(4.75)) < 1e-12
+
+
+def test_mr_entry_order_math_and_stop():
+    b = MrFarmBot("BT2USDT")
+    orders = b.cycle(_MR_DIP)
+    assert len(orders) == 1
+    o = orders[0]
+    assert o["tag"] == "MR-ENTRY" and o["side"] == "buy"
+    assert abs(o["price"] - 90.0 * 1.0002) < 1e-9          # 2bps slip on entry
+    qty = round(95.0 / (90.0 * 1.0002), 8)                 # 95% of $100 cash
+    assert abs(o["qty"] - qty) < 1e-9
+    assert abs(b.stop_price - (90.0 * 1.0002 - 1.5 * 4 * math.sqrt(4.75))) < 1e-9
+    assert abs(b.entry_bw - 4 * math.sqrt(4.75)) < 1e-12
+    # broker envelope: cash = 100 - cost - 4bp fee, single position
+    assert abs(b.broker.cash - (100.0 - qty * 90.0 * 1.0002 * 1.0004)) < 1e-9
+    assert b.broker.positions["BT2USDT"].qty == qty
+
+
+def test_mr_holds_without_signal_between_entry_and_exit():
+    b = MrFarmBot("BT3USDT")
+    b.cycle(_MR_DIP)
+    assert b.cycle([100.0] * 19 + [90.0, 90.0]) == []      # still stretched, hold
+
+
+def test_mr_tp_exit_at_midband_cross():
+    b = MrFarmBot("BT4USDT")
+    b.cycle(_MR_DIP)
+    # revert leg: window [100]*17+[90,100] -> mid = 1890/20 = 94.5; px=100>=mid
+    orders = b.cycle([100.0] * 18 + [90.0, 100.0])
+    assert len(orders) == 1 and orders[0]["tag"] == "TP-MIDBAND"
+    assert abs(orders[0]["price"] - 100.0 * (1 - 0.0002)) < 1e-9   # sell slip
+    qty = round(95.0 / (90.0 * 1.0002), 8)
+    assert abs(b.broker.realized_pnl -
+               (100.0 * 0.9998 - 90.0 * 1.0002) * qty) < 1e-6
+    assert b.broker.realized_pnl > 0
+    assert "BT4USDT" not in b.broker.positions
+    assert b.stop_price is None
+
+
+def test_mr_stop_loss_uses_entry_time_bandwidth():
+    b = MrFarmBot("BT5USDT")
+    b.cycle(_MR_DIP)
+    # slide: window [100]*17+[90,90,70] -> px=70 <= stop 76.941303
+    orders = b.cycle([100.0] * 17 + [90.0, 90.0, 70.0])
+    assert len(orders) == 1 and orders[0]["tag"] == "MR-STOP"
+    assert b.broker.realized_pnl < 0
+    assert "BT5USDT" not in b.broker.positions
+
+
+def test_mr_fee_gate_rejects_micro_distance_dip():
+    # dip 0.3 instead of 10: window mean 99.985, sd = 0.0653835,
+    # z = -4.3589 (still armed) BUT dist-to-mid = 0.285 ->
+    # RT cost 12bps * 99.7 = 0.11964 > 0.4 * 0.285 = 0.114 -> skip.
+    b = MrFarmBot("BT6USDT")
+    assert b.cycle([100.0] * 19 + [99.7]) == []
+    assert "BT6USDT" not in b.broker.positions
+    assert abs(b.broker.cash - 100.0) < 1e-9
+
+
+def test_mr_fee_gate_helper_boundaries():
+    # 12bps on 100 = 0.12; allowance = 0.4 * dist
+    assert fee_gate_ok(100.0, 0.30) is True         # exact equality passes
+    assert fee_gate_ok(100.0, 0.2999) is False      # strictly-over rejects
+    assert fee_gate_ok(100.0, 100.0) is True
+    # heavier friction (8bps fee, 5bps slip -> RT 26bps = 0.26 on 100)
+    assert fee_gate_ok(100.0, 0.65, fee_bps=8, slippage_bps=5) is True
+    assert fee_gate_ok(100.0, 0.64, fee_bps=8, slippage_bps=5) is False
+
+
+def test_mr_no_second_position_while_holding():
+    b = MrFarmBot("BT7USDT")
+    first = b.cycle(_MR_DIP)
+    again = b.cycle([100.0] * 19 + [90.0] + [90.0])
+    assert len(first) == 1 and again == []
+    assert b.broker.positions["BT7USDT"].qty == first[0]["qty"]
+
+
+def test_mr_disabled_bot_never_trades():
+    b = MrFarmBot("BT8USDT")
+    b.enabled = False
+    assert b.cycle(_MR_DIP) == []
+    assert b.broker.positions == {}
+
+
+def test_mr_short_history_is_a_safe_noop():
+    b = MrFarmBot("BT9USDT")
+    assert b.cycle([100.0] * 5) == []
+    assert b.last_z is None and b.broker.positions == {}
+    assert b.detector.state == "SIDEWAYS"           # warm-up default
+
+
+def test_mr_kill_switch_flattens_on_regime_flip():
+    # Enter the dip, then ride a -1.0/bar downtrend: ADX crosses 20 and the
+    # detector needs THREE consecutive TRENDING readings to leave SIDEWAYS
+    # (hysteresis) -> on the confirmed flip the open position is flattened
+    # with [MRFLIP-CLOSE] BEFORE any further tax is paid (gov. princ. 3).
+    b = MrFarmBot("BT10USDT")
+    assert [o["tag"] for o in b.cycle([100.0] * 19 + [90.0])] == ["MR-ENTRY"]
+    dec = lambda n: [100.0] * 19 + [90.0] + [139.0 - i for i in range(n)]
+    assert b.cycle(dec(20)) == []                   # streak 1: held
+    assert b.cycle(dec(21)) == []                   # streak 2: held
+    orders = b.cycle(dec(22))                       # streak 3: CONFIRMED flip
+    assert [o["tag"] for o in orders] == ["MRFLIP-CLOSE"]
+    assert orders[0]["side"] == "sell"
+    assert "BT10USDT" not in b.broker.positions
+    assert b.stop_price is None and b.entry_bw is None
+    # afterwards: no zombie entries in a trending tape
+    assert b.cycle(dec(23)) == []
+
+
 def run_all():
     failures = 0
     skipped = 0
