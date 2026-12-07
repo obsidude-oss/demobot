@@ -3453,6 +3453,111 @@ def test_mr_kill_switch_flattens_on_regime_flip():
     assert b.cycle(dec(23)) == []
 
 
+# ===========================================================================
+# FLEET MODULE — FleetCommander aggregation + FLEET_DD_KILL governance (P1)
+# ===========================================================================
+from demobot.fleet import FleetCommander                  # noqa: E402
+from demobot.paper import Position                        # noqa: E402
+
+
+class _FakeBot:
+    """Minimal fleet member: a PaperBroker envelope with family metadata."""
+
+    def __init__(self, cash, family="MR", symbol=None, qty=0.0,
+                 entry_price=0.0):
+        self.broker = PaperBroker(starting_cash=cash)
+        if symbol:
+            self.broker.positions[symbol] = Position(symbol, qty,
+                                                     entry_price, 0.0)
+        self.family = family
+        self.enabled = True
+
+
+def test_fleet_aggregation_math_exact():
+    a = _FakeBot(60.0, symbol="AAAUSDT", qty=2.0, entry_price=10.0)
+    b = _FakeBot(25.0)
+    fc = FleetCommander({"mr-a": a, "mr-b": b}, fleet_start_equity=85.0)
+    marks = {"AAAUSDT": 12.0}
+    assert fc.per_bot_equity(marks) == {"mr-a": 84.0, "mr-b": 25.0}
+    assert fc.fleet_equity(marks) == 109.0
+    assert abs(fc.drawdown_pct(marks) - (109.0 / 85.0 - 1) * 100) < 1e-12
+    assert fc.drawdown_pct(marks) > 0                       # in profit
+    assert fc.check_kill(marks) is None
+
+
+def test_fleet_dd_kill_below_threshold_disables_mr_and_alerts():
+    a = _FakeBot(50.0)
+    b = _FakeBot(48.0)
+    car = _FakeBot(50.0, family="CARRY")
+    fc = FleetCommander({"mr-a": a, "mr-b": b, "carry-x": car},
+                        fleet_start_equity=148.0)
+    payload = fc.check_kill({})          # 98 < 0.97*148 = 143.56
+    assert payload["event"] == "FLEET_DD_KILL"
+    assert sorted(payload["disabled"]) == ["mr-a", "mr-b"]
+    assert payload["disabled"] and not a.enabled and not b.enabled
+    assert car.enabled                                   # other family spared
+    assert abs(payload["drawdown_pct"] - (98.0 / 148.0 - 1) * 100) < 1e-12
+    assert payload["start_equity"] == 148.0
+    # idempotent: refiring while already-flat finds nothing left to disable
+    again = fc.check_kill({})
+    assert again["event"] == "FLEET_DD_KILL" and again["disabled"] == []
+    assert again["latched"] is True
+
+
+def test_fleet_exactly_at_minus_three_pct_survives():
+    fc = FleetCommander({"mr-a": _FakeBot(97.0)}, fleet_start_equity=100.0)
+    assert fc.drawdown_pct({}) == -3.0
+    assert fc.check_kill({}) is None                     # strict '<' only
+    assert fc.registry["mr-a"].enabled is True
+    # one Basispunkt deeper: 96.999 -> kill fires
+    fc2 = FleetCommander({"mr-a": _FakeBot(96.999)}, fleet_start_equity=100.0)
+    assert fc2.check_kill({})["event"] == "FLEET_DD_KILL"
+
+
+def test_fleet_custom_ceiling_matches_membership_math():
+    fc = FleetCommander({"mr-a": _FakeBot(90.0)}, fleet_start_equity=100.0,
+                        dd_kill_pct=10.0)
+    assert fc.check_kill({}) is None                     # exactly -10 survives
+    fc2 = FleetCommander({"mr-a": _FakeBot(89.9999)},
+                         fleet_start_equity=100.0, dd_kill_pct=10.0)
+    assert fc2.check_kill({})["event"] == "FLEET_DD_KILL"
+
+
+def test_fleet_pause_and_resume_family_and_single():
+    a, b = _FakeBot(40.0), _FakeBot(40.0)
+    car = _FakeBot(40.0, family="CARRY")
+    fc = FleetCommander({"mr-a": a, "mr-b": b, "carry-x": car},
+                        fleet_start_equity=120.0)
+    assert sorted(fc.pause()) == ["mr-a", "mr-b"]        # family-wide rest
+    assert not a.enabled and not b.enabled and car.enabled
+    assert fc.pause("carry-x") == ["carry-x"]
+    assert not car.enabled
+    assert sorted(fc.resume()) == ["mr-a", "mr-b"]       # MR family back up
+    assert a.enabled and b.enabled
+    fc.resume("carry-x")
+    assert car.enabled
+    assert fc.resume("ghost") == []                      # unknown id is safe
+    # pause respects already-disabled bots and DD episodes re-arm on resume
+    fc.pause()
+    fc.pause()
+    assert not a.enabled
+    fc.resume()
+
+
+def test_fleet_snapshot_shape_and_dd_math():
+    a = _FakeBot(45.0, symbol="AAAUSDT", qty=1.0, entry_price=20.0)
+    b = _FakeBot(50.0)
+    fc = FleetCommander({"mr-a": a, "mr-b": b}, fleet_start_equity=95.0)
+    snap = fc.snapshot({"AAAUSDT": 21.0}, ts=1_765_000_000.0)
+    assert set(snap) == {"ts", "fleet_equity", "start_equity", "per_bot",
+                         "drawdown_pct", "kill_latched"}
+    assert snap["ts"] == 1_765_000_000.0
+    assert snap["per_bot"]["mr-a"] == 66.0 and snap["per_bot"]["mr-b"] == 50.0
+    assert snap["fleet_equity"] == 116.0
+    assert abs(snap["drawdown_pct"] - (116.0 / 95.0 - 1) * 100) < 1e-12
+    assert snap["kill_latched"] is False
+
+
 def run_all():
     failures = 0
     skipped = 0
