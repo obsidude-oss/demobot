@@ -25,10 +25,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from demobot.centaur_client import CentaurClient
 from demobot.copycat import (CopyRuleEngine, CopyRules,
-                             extract_close_events)
+                             TraderCopiesLedger, extract_close_events)
 from demobot import copycat_alpha
 from demobot.notifier import Notifier
 from demobot.paper import PaperBroker
+from demobot.resilience import CircuitBreaker
 
 REPO = Path(__file__).resolve().parent
 STATE_DIR = REPO / "state"
@@ -92,6 +93,9 @@ def run_cycle(client: CentaurClient, engine: CopyRuleEngine,
     broker.save(str(BROKER_PATH))
     engine.store.purge_expired()
     engine.store.save()
+    ledger = getattr(engine, "ledger", None)
+    if ledger is not None:
+        ledger.save()
 
     longs = sum(1 for p in positions if p.side == "long")
     eq = broker.equity({})
@@ -144,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
     engine = copycat_alpha.make_engine(rules, store_path=str(STORE_PATH),
                                        state_dir=str(STATE_DIR))
     assert engine.store is not None
+    engine.ledger = TraderCopiesLedger(
+        str(STATE_DIR / "copycat_trader_copies.json"))
     notifier = Notifier(prefix="[CopyCat TG]\n")
     client = CentaurClient()
 

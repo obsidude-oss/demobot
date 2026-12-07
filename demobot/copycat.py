@@ -39,6 +39,11 @@ class CopyRules:
     confluence_enabled: bool = True
     confluence_min_holders: int = 2
     confluence_relaxed_win_rate: float = 0.45
+    # concentration limits: max simultaneous copies per leader, and total
+    # gross open notional ceiling (% of equity) — crossing it evicts the
+    # OLDEST paper copies first (FIFO by opened_ts) before a new entry
+    max_open_copies_per_trader: int = 5
+    max_heat_pct: float = 35.0          # 0 disables the heat governor
 
 
 @dataclass
@@ -224,6 +229,64 @@ class CopySignalStore:
         save_state_file(payload, self.path)
 
 
+class TraderCopiesLedger:
+    """Persisted trader -> {paper_symbol: opened_ts} open-copy registry.
+
+    Powers the per-leader allocation cap (no single leader concentrates the
+    paper book) and lets exit/eviction paths retire their counts.  Separate
+    file from the broker book so neither format nor CLI contract moves; a
+    missing file simply means zero recorded copies (rebuilt lazily).
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self.opened: dict[int, dict[str, float]] = {}
+        self._load()
+
+    # ------------------------------------------------------------------
+    def _load(self) -> None:
+        def apply(d):
+            reg: dict[int, dict[str, float]] = {}
+            for tid, syms in (d.get("opened") or {}).items():
+                try:
+                    tid_i = int(tid)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(syms, dict):
+                    reg[tid_i] = {str(s): float(t) for s, t in syms.items()
+                                  if isinstance(t, (int, float))}
+            self.opened = reg
+            return self
+
+        load_state_file(self.path, loader=apply)
+
+    def save(self) -> None:
+        payload = {"version": 1, "saved_at": time.time(),
+                   "opened": {str(t): dict(s) for t, s in self.opened.items()}}
+        save_state_file(payload, self.path)
+
+    # ------------------------------------------------------------------
+    def open_count(self, trader_id: int | None) -> int:
+        if trader_id is None:
+            return 0
+        return len(self.opened.get(int(trader_id), {}))
+
+    def record_open(self, trader_id: int | None, symbol: str,
+                    ts: float) -> None:
+        if trader_id is None:
+            return
+        self.opened.setdefault(int(trader_id), {})[symbol] = ts
+
+    def record_close(self, trader_id: int | None, symbol: str) -> None:
+        if trader_id is None:
+            return
+        syms = self.opened.get(int(trader_id))
+        if syms is not None:
+            syms.pop(symbol, None)
+            if not syms:
+                self.opened.pop(int(trader_id), None)
+
+
 class CopyRuleEngine:
     """Filters leader positions down to copyable paper orders.
 
@@ -233,9 +296,11 @@ class CopyRuleEngine:
     """
 
     def __init__(self, rules: CopyRules | None = None,
-                 store: CopySignalStore | None = None):
+                 store: CopySignalStore | None = None,
+                 ledger: "TraderCopiesLedger | None" = None):
         self.rules = rules or CopyRules()
         self.store = store
+        self.ledger = ledger
 
     # --------------------------- confluence ----------------------------------
     @staticmethod
@@ -351,11 +416,63 @@ class CopyRuleEngine:
                             {s: p.entry_price for s, p in
                              broker.positions.items()}))
                     out.append(ca)
+                    if self.ledger:
+                        self.ledger.record_close(ev.trader_id, sym)
                     if notifier:
                         notifier.send(ca.telegram_line())
             if self.store:
                 self.store.mark_event(ev.event_id, ts=now)
         return out
+
+    # --------------------- concentration governors ----------------------------
+    @staticmethod
+    def gross_heat_pct(broker: PaperBroker, marks: dict, equity: float) -> float:
+        """Gross open notional as % of equity (both directions summed)."""
+        if equity <= 0:
+            return 0.0
+        gross = sum(abs(p.qty) * marks.get(s, p.entry_price)
+                    for s, p in broker.positions.items())
+        return gross / equity * 100.0
+
+    def _enforce_heat(self, broker: PaperBroker, marks: dict,
+                      equity: float, notifier: Notifier | None = None,
+                      now: float | None = None) -> list[str]:
+        """FIFO-evict oldest paper copies while heat exceeds the cap.
+
+        Oldest = lowest opened_ts (copies land via process()'s broker.order
+        ts).  Retires the per-leader ledger entries and alerts each eviction
+        once.  Returns evicted symbols in eviction order.
+        """
+        r = self.rules
+        now = now if now is not None else time.time()
+        if r.max_heat_pct <= 0:
+            return []
+        evicted: list[str] = []
+        while broker.positions and \
+                self.gross_heat_pct(broker, marks, equity) > r.max_heat_pct:
+            oldest_sym, oldest = min(
+                broker.positions.items(), key=lambda kv: kv[1].opened_ts)
+            px = marks.get(oldest_sym) or oldest.entry_price
+            qty = abs(oldest.qty)
+            try:
+                broker.order(oldest_sym, "sell", qty, float(px), ts=now)
+            except Exception as exc:            # paper venue hiccup
+                print(f"[COPYCAT-HEAT] eviction order failed "
+                      f"{oldest_sym}: {exc}")
+                break
+            evicted.append(oldest_sym)
+            if self.ledger:
+                for tid, syms in list(self.ledger.opened.items()):
+                    if oldest_sym in syms:
+                        self.ledger.record_close(tid, oldest_sym)
+            print(f"[COPYCAT-HEAT] evicted {oldest_sym} qty={qty:g} "
+                  f"@ {float(px):g} (oldest copy; heat>{r.max_heat_pct:g}%)")
+            if notifier:
+                notifier.send(f"[COPYCAT-HEAT] evicted {oldest_sym} "
+                              f"qty={qty:g} @ {float(px):g} "
+                              f"(oldest copy; portfolio heat > "
+                              f"{r.max_heat_pct:g}%)")
+        return evicted
 
     # ---------------------------- pipeline -----------------------------------
     def process(self, positions: list, broker: PaperBroker,
@@ -390,6 +507,26 @@ class CopyRuleEngine:
                                               pc[0].asset_id or 0)):
             if len(actions) >= r.max_copies_per_cycle:
                 break
+            # per-leader allocation cap: never concentrate the paper book
+            # in one leader's conviction (None trader rows are exempt)
+            if self.ledger and pos.trader_id is not None and \
+                    r.max_open_copies_per_trader > 0 and \
+                    self.ledger.open_count(pos.trader_id) >= \
+                    r.max_open_copies_per_trader:
+                print(f"[COPYCAT] SKIP trader={pos.trader_id} "
+                      f"asset={pos.symbol()} "
+                      f"per-leader cap {r.max_open_copies_per_trader} "
+                      f"open copies reached")
+                if self.store:
+                    self.store.mark(pos.dup_key(), ts=now)
+                continue
+            # portfolio heat governor: FIFO-evict oldest copies when the
+            # incoming copy would push gross notional past the ceiling
+            if r.max_heat_pct > 0 and self.gross_heat_pct(
+                    broker, marks, equity) + r.max_position_pct > \
+                    r.max_heat_pct:
+                self._enforce_heat(broker, marks, equity, notifier=notifier,
+                                   now=now)
             price = float(pos.current_price)
             qty = self.size_qty(equity, r.max_position_pct, price)
             ok = qty > 0
@@ -405,6 +542,8 @@ class CopyRuleEngine:
                     ok, note, qty = False, f"order error: {exc}", 0.0
             if self.store:
                 self.store.mark(pos.dup_key(), ts=now)
+            if ok and self.ledger:
+                self.ledger.record_open(pos.trader_id, pos.symbol(), now)
             if ok:
                 action = CopyAction(
                     ts=now, trader_id=pos.trader_id, asset=pos.symbol(),

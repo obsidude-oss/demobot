@@ -685,7 +685,7 @@ from demobot.centaur_client import (CentaurClient, TraderPosition,  # noqa: E402
                                     normalize_leaders_book)
 from demobot.copycat import (CopyRuleEngine, CopyRules,            # noqa: E402
                              CopySignalStore, CopyAction, CloseEvent,
-                             extract_close_events)
+                             TraderCopiesLedger, extract_close_events)
 
 
 def _mk_pos(trader, asset, side, entry=100.0, cur=110.0, ret=10.0,
@@ -1345,6 +1345,191 @@ def test_copycat_confluence_tagged_end_to_end_through_process():
     replay = store_eng.process([mid_conf], b2, notifier=None, now=2.0,
                                confluence_idx=idx)
     assert len(first) == 1 and replay == [] and len(b2.fills) == 1
+
+
+# ======================================================================
+# resilience — circuit breaker, state corruption guard (backup/restore)
+# ======================================================================
+def test_resilience_circuit_breaker_trip_cooldown_and_single_alert():
+    from demobot.resilience import CircuitBreaker
+    brk = CircuitBreaker(threshold=3, cooldown_sec=100.0)
+    now = 1_000.0
+    assert brk.can_run(now=now)
+    assert brk.record_failure(now=now + 1) is False
+    assert brk.record_failure(now=now + 2) is False
+    tripped = brk.record_failure(now=now + 3)
+    assert tripped is True and brk.is_open          # tripped at t=1003
+    # alert drains exactly once, exactly on trip
+    assert brk.take_alert() is True and brk.take_alert() is False
+    # inside cooldown: silenced
+    assert not brk.can_run(now=now + 50)
+    # half-open probe allowed after the full cooldown (trip + 100s)
+    assert not brk.can_run(now=now + 102)
+    assert brk.can_run(now=now + 110)
+    # failure during half-open re-arms the pause WITHOUT a duplicate alert
+    assert brk.record_failure(now=now + 112) is False
+    assert brk.opened_at == now + 112 and brk.take_alert() is False
+    assert not brk.can_run(now=now + 150)
+    assert brk.can_run(now=now + 250)
+    # success resets everything
+    brk.record_success()
+    assert brk.consecutive_failures == 0 and not brk.is_open and \
+        brk.can_run(now=now + 251)
+
+
+def test_resilience_broker_save_keeps_backup_and_restores_on_corruption():
+    import tempfile as _tf
+    good = _tf.mktemp(suffix="-broker.json")
+    PaperBroker(starting_cash=1_000, fee_pct=0.0).save(good)   # gen0: empty
+    b = PaperBroker.load(good)
+    b.order("BTC-PAPER", "buy", 1.0, 100.0, ts=1.0)
+    b.save(good)                                    # gen1: 1 BTC long
+    assert os.path.exists(good + ".bak")
+    backup = PaperBroker.load(good + ".bak")
+    assert "BTC-PAPER" not in backup.positions      # previous generation
+    # corrupt the PRIMARY: loader transparently restores from backup
+    with open(good, "w") as f:
+        f.write("{\"starting_cash\": 1000, ")       # truncated JSON
+    healed = PaperBroker.load(good)
+    assert abs(healed.cash - 1_000.0) < 1e-9        # backup generation
+    assert "BTC-PAPER" not in healed.positions
+    # corrupted primary moved aside for forensics, not silently deleted
+    assert any(p.startswith(os.path.basename(good) + ".corrupt-")
+               for p in os.listdir(os.path.dirname(good)))
+    # nothing recoverable anywhere -> fresh book, daemon still boots
+    empty_path = _tf.mktemp(suffix="-broker.json")
+    with open(empty_path, "w") as f:
+        f.write("not json at all")
+    fresh = PaperBroker.load(empty_path)
+    assert fresh.starting_cash == 10_000.0 and fresh.positions == {}
+
+
+def test_resilience_store_backup_restore_and_atomic_save_shape():
+    import time as _t
+    store = CopySignalStore(tempfile.mktemp(suffix="-store.json"),
+                            ttl_sec=1e6)
+    store.mark((5, 900, "long"), ts=_t.time())
+    store.save()
+    # same on-disk schema as before the guard landed (format compatible)
+    raw = json.load(open(store.path))
+    assert raw["seen"] == {"5|900|long": store.seen[(5, 900, "long")]} \
+        and raw["version"] == 1
+    assert os.path.exists(store.path + ".bak")
+    reopened = CopySignalStore(store.path, ttl_sec=1e6)
+    assert reopened.seen_recently((5, 900, "long"))
+    # corrupt primary -> seen map recovered from the backup generation
+    with open(store.path, "w") as f:
+        f.write("{broken")
+    healed = CopySignalStore(store.path, ttl_sec=1e6)
+    assert healed.seen_recently((5, 900, "long"))
+
+
+# ======================================================================
+# concentration governors — per-leader copy cap + portfolio heat w/
+# oldest-copy FIFO eviction + COPYCAT-HEAT alerts
+# ======================================================================
+def test_copycat_ledger_roundtrip_counts_and_close_retirement():
+    led = TraderCopiesLedger(tempfile.mktemp(suffix="-ledger.json"))
+    led.record_open(9, "AAA-PAPER", ts=1.0)
+    led.record_open(9, "BBB-PAPER", ts=2.0)
+    led.record_open(7, "CCC-PAPER", ts=3.0)
+    led.record_open(None, "DDD-PAPER", ts=4.0)      # anonymous: ignored
+    assert led.open_count(9) == 2 and led.open_count(7) == 1
+    led.save()
+    reopened = TraderCopiesLedger(led.path)
+    assert reopened.open_count(9) == 2 and reopened.open_count(7) == 1
+    reopened.record_close(9, "AAA-PAPER")
+    assert reopened.open_count(9) == 1 and \
+        "AAA-PAPER" not in reopened.opened[9]
+    reopened.record_close(9, "BBB-PAPER")
+    assert 9 not in reopened.opened                 # empty bucket prunes
+    assert reopened.open_count(None) == 0           # never registered
+
+
+def test_copycat_per_leader_cap_blocks_candidates_when_at_cap():
+    store = CopySignalStore(tempfile.mktemp(suffix=".json"), ttl_sec=1e6)
+    led = TraderCopiesLedger(tempfile.mktemp(suffix=".json"))
+    led.record_open(9, "HAVE1-PAPER", ts=1.0)
+    led.record_open(9, "HAVE2-PAPER", ts=2.0)
+    eng = CopyRuleEngine(CopyRules(min_win_rate=0.0,
+                                   max_open_copies_per_trader=2),
+                         store=store, ledger=led)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    p1 = _mk_pos(9, 700, "long", entry=95.0, cur=100.0, wr=0.9)
+    p2 = _mk_pos(9, 701, "long", entry=95.0, cur=100.0, wr=0.9)
+    p3 = _mk_pos(8, 702, "long", entry=95.0, cur=100.0, wr=0.9)
+    acts = eng.process([p1, p2, p3], b, notifier=None, now=10.0)
+    # trader 9 is at cap (2 open) -> its candidates skipped with a logged
+    # reason and dedup keys marked; trader 8 copies fine
+    assert len(acts) == 1 and acts[0].trader_id == 8
+    assert led.open_count(8) == 1 and led.open_count(9) == 2
+    assert set(b.positions) == {"A702-PAPER"}
+    assert store.seen_recently(p1.dup_key(), now=11.0) and \
+        store.seen_recently(p2.dup_key(), now=11.0)   # anti-spam marks
+    # cap=0 disables the governor entirely
+    eng_off = CopyRuleEngine(CopyRules(min_win_rate=0.0,
+                                       max_open_copies_per_trader=0),
+                             store=store, ledger=led)
+    acts2 = eng_off.process([_mk_pos(9, 710, "long", entry=95.0, cur=100.0,
+                                     wr=0.9)],
+                            PaperBroker(starting_cash=10_000, fee_pct=0.0),
+                            notifier=None, now=12.0)
+    assert len(acts2) == 1 and acts2[0].trader_id == 9
+
+
+def test_copycat_heat_governor_fifoevicts_oldest_and_alerts():
+    store = CopySignalStore(tempfile.mktemp(suffix=".json"), ttl_sec=1e6)
+    led = TraderCopiesLedger(tempfile.mktemp(suffix=".json"))
+    led.record_open(9, "OLD-PAPER", ts=1.0)
+    led.record_open(8, "NEW-PAPER", ts=2.0)
+    eng = CopyRuleEngine(CopyRules(min_win_rate=0.0, max_heat_pct=5.0,
+                                   max_position_pct=2.0,
+                                   max_open_copies_per_trader=99),
+                         store=store, ledger=led)
+    b = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    # two manual legacy copies of ~30% heat each, OLD opened first
+    b.order("OLD-PAPER", "buy", 3.0, 100.0, ts=1.0)     # 300 notional
+    b.order("NEW-PAPER", "buy", 3.0, 100.0, ts=2.0)     # +300 => ~60%
+    marks = {"OLD-PAPER": 100.0, "NEW-PAPER": 100.0, "A705-PAPER": 100.0}
+    assert eng.gross_heat_pct(b, marks, b.equity(marks)) > 55.0
+    alerts: list[str] = []
+
+    class _CapN:
+        @staticmethod
+        def send(txt):
+            alerts.append(txt)
+
+    p_new = _mk_pos(8, 705, "long", entry=95.0, cur=100.0, wr=0.9)
+    acts = eng.process([p_new], b, notifier=_CapN(), now=20.0,
+                       confluence_idx=None)
+    # incoming 2% would blow the 5% cap -> oldest copies evicted FIFO
+    heat_alerts = [a for a in alerts if a.startswith("[COPYCAT-HEAT]")]
+    assert len(heat_alerts) >= 2, alerts      # OLD then NEW evicted
+    heat_after = eng.gross_heat_pct(b, marks, b.equity(marks))
+    assert heat_after <= 5.0 + 1e-9, heat_after
+    # ledger retired the evicted copies
+    assert "OLD-PAPER" not in led.opened.get(9, {}) and \
+        "NEW-PAPER" not in led.opened.get(8, {})
+    assert len(acts) == 1 and acts[0].asset == "A705-PAPER"
+    # disabled governor (max_heat_pct=0) never touches the book
+    eng_off = CopyRuleEngine(CopyRules(min_win_rate=0.0, max_heat_pct=0.0),
+                             store=store, ledger=led)
+    b2 = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    b2.order("BIG-PAPER", "buy", 0.9, 100.0, ts=1.0)
+    assert eng_off.process([], b2, notifier=None, now=1.0) == []
+    assert "BIG-PAPER" in b2.positions
+
+
+def test_copycat_exit_close_retires_ledger_entry():
+    led = TraderCopiesLedger(tempfile.mktemp(suffix=".json"))
+    led.record_open(45, "ANT-PAPER", ts=1.0)
+    eng = CopyRuleEngine(CopyRules(), store=None, ledger=led)
+    b = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    b.order("ANT-PAPER", "buy", 1.0, 100.0, ts=1.0)
+    evs = [CloseEvent(event_id=11, position_id=5, trader_id=45, asset_id=2041,
+                      asset_symbol="ANT", direction="long", price=110.0)]
+    acts = eng.process_exits(evs, b, notifier=None, now=5.0)
+    assert len(acts) == 1 and led.open_count(45) == 0
 
 
 # ======================================================================
