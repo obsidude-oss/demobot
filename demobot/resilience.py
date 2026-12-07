@@ -67,6 +67,10 @@ class CircuitBreaker:
                 self.total_opens += 1
                 self.alerted = False
                 return True
+            if now - self.opened_at >= self.cooldown_sec:
+                # failed half-open probe: re-arm the pause; no duplicate
+                # alert (the episode is already known to the operator)
+                self.opened_at = now
         return False
 
     def take_alert(self) -> bool:
@@ -96,6 +100,12 @@ def save_state_file(obj, path: str, backup: bool = True) -> None:
     with open(tmp, "w") as f:
         json.dump(payload, f, indent=1)
     os.replace(tmp, path)
+    if backup and not os.path.exists(path + ".bak"):
+        # seed a recoverable snapshot even before any second generation
+        try:
+            shutil.copy2(path, path + ".bak")
+        except OSError:
+            pass
 
 
 def load_state_file(path: str, loader=None, factory=None):
@@ -140,8 +150,11 @@ def load_state_file(path: str, loader=None, factory=None):
     if obj is not None:
         print(f"[state-guard] restored state from backup: {path}.bak")
         return obj
-    print(f"[state-guard] no recoverable state for {path}; "
-          "starting fresh")
+    if os.path.exists(path) or os.path.exists(path + ".bak"):
+        # only alarming when there WAS state to recover; a virgin path is
+        # a normal first boot, not data loss
+        print(f"[state-guard] no recoverable state for {path}; "
+              "starting fresh")
     if factory is not None:
         return factory()
     return None
