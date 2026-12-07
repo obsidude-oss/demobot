@@ -2778,6 +2778,108 @@ def test_parent_sizing_hook_broken_callback_falls_back_to_rules_pct():
     assert abs(fill.qty * 100.0 - 200.0) < 1e-6
 
 
+# ===========================================================================
+# REGIME MODULE — ADX(14) classifier + leave-sideways hysteresis (P1 MR-FARM)
+# ===========================================================================
+from demobot.regime import (SIDEWAYS, TRENDING_DOWN, TRENDING_UP,  # noqa: E402
+                            RegimeDetector, adx_di_series, raw_regime)
+
+
+def test_adx_di_hand_computed_period3():
+    # closes == highs == lows = [1, 2, 1.5, 2.5, 2.0, 2.6], period=3.
+    # Per-bar TR = |Δclose| on a flat-candle ramp: [1, .5, 1, .5, .6];
+    # +DM = [1, 0, 1, 0, .6], -DM = [0, .5, 0, .5, 0].
+    # Seed sums (first 3): str=2.5 spm=2 smm=0.5 -> DI+ = 200/2.5 = 80,
+    # DI- = 50/2.5 = 20, DX = 100*60/100 = 60.
+    # Wilder recursion str' = str - str/3 + tr_next, then DX/ADX:
+    #   i=4: str=2.166667 spm=1.333333 smm=0.833333 -> DI+=61.538462,
+    #        DI-=38.461538, DX=23.076923
+    #   i=5: str=2.144444 spm=1.488889 smm=0.555556 -> DI+=69.387755*?
+    #        DI+=72.826087, DI-=27.173913, DX=45.652174
+    #   ADX[5] = mean(60, 23.076923, 45.652174) = 42.909699
+    c = [1.0, 2.0, 1.5, 2.5, 2.0, 2.6]
+    adx, pdi, mdi = adx_di_series(c, c, c, period=3)
+    assert adx[:4] == [None] * 4
+    assert pdi[3] is not None
+    assert abs(pdi[3] - 80.0) < 1e-9
+    assert abs(mdi[3] - 20.0) < 1e-9
+    assert abs(pdi[4] - 61.5384615384615385) < 1e-9
+    assert abs(mdi[4] - 38.4615384615384638) < 1e-9
+    assert adx[4] is None                      # only 2 DX values so far
+    assert abs(pdi[5] - 72.8260869565217391) < 1e-9
+    assert abs(mdi[5] - 27.1739130434782620) < 1e-9
+    assert abs(adx[5] - 42.9096989966555205) < 1e-9
+
+
+def test_adx_warmup_none_then_convergence():
+    ramp = [100.0 + i for i in range(40)]
+    adx, pdi, mdi = adx_di_series(ramp, ramp, ramp, period=14)
+    assert all(v is None for v in adx[:27])    # first smoothed ADX @ 2p-1
+    assert abs(adx[27] - 100.0) < 1e-9         # perfect ramp: DX=100 seeded
+    assert abs(pdi[27] - 100.0) < 1e-9 and abs(mdi[27]) < 1e-9
+    assert abs(adx[-1] - 100.0) < 1e-9
+
+
+def test_regime_constant_closes_is_sideways():
+    const = [100.0] * 40
+    adx, pdi, mdi = adx_di_series(const, const, const, period=14)
+    assert adx[-1] == 0.0                      # zero TR and zero DM -> DX=0
+    d = RegimeDetector()
+    assert d.update(const, const, const) == SIDEWAYS
+    assert raw_regime(None, None, None) == SIDEWAYS   # warm-up default
+
+
+def test_regime_monotonic_ramps_are_trending():
+    up = [100.0 + i for i in range(40)]
+    dn = [100.0 - i for i in range(40)]
+    du, nu = RegimeDetector(), RegimeDetector()
+    for i in range(21, 41):
+        su = du.update(up[:i], up[:i], up[:i])
+        sn = nu.update(dn[:i], dn[:i], dn[:i])
+    assert su == TRENDING_UP and du.last_di_plus > du.last_di_minus
+    assert sn == TRENDING_DOWN and nu.last_di_minus > nu.last_di_plus
+    assert du.state == TRENDING_UP and nu.state == TRENDING_DOWN
+
+
+def test_regime_oscillator_is_sideways():
+    osc = [99.0 if i % 2 == 0 else 101.0 for i in range(40)]
+    d = RegimeDetector()
+    for i in range(21, 41):
+        s = d.update(osc[:i], osc[:i], osc[:i])
+    assert s == SIDEWAYS
+    assert d.last_adx < 20.0
+    assert abs(d.last_di_plus - d.last_di_minus) < 10.0   # balanced flows
+
+
+def test_regime_hysteresis_requires_three_consecutive_to_leave():
+    d = RegimeDetector(exit_confirm=3)
+    d.observe_raw(SIDEWAYS)
+    assert d.state == SIDEWAYS
+    assert d.observe_raw(TRENDING_UP) == SIDEWAYS      # 1st blip held
+    assert d.observe_raw(TRENDING_UP) == SIDEWAYS      # 2nd blip held
+    assert d.observe_raw(TRENDING_UP) == TRENDING_UP   # 3rd confirms exit
+    assert d.state == TRENDING_UP
+
+
+def test_regime_hysteresis_alternating_direction_never_confirms():
+    d = RegimeDetector(exit_confirm=3)
+    d.observe_raw(SIDEWAYS)
+    assert d.observe_raw(TRENDING_UP) == SIDEWAYS
+    assert d.observe_raw(TRENDING_DOWN) == SIDEWAYS    # direction broke streak
+    assert d.observe_raw(TRENDING_DOWN) == SIDEWAYS
+    assert d.observe_raw(TRENDING_UP) == SIDEWAYS      # reset again
+    assert d.observe_raw(TRENDING_DOWN) == SIDEWAYS
+    assert d.state == SIDEWAYS
+
+
+def test_regime_reenters_sideways_immediately():
+    d = RegimeDetector(exit_confirm=3)
+    for _ in range(3):
+        d.observe_raw(TRENDING_UP)
+    assert d.state == TRENDING_UP
+    assert d.observe_raw(SIDEWAYS) == SIDEWAYS         # no counter-hysteresis
+
+
 def run_all():
     failures = 0
     skipped = 0
