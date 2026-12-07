@@ -162,6 +162,26 @@ alerts close the loop end-to-end.
 | `min_notional_usd` | `5.0` | dust guard |
 | `dedup` | 168 h TTL | key `(traderId, assetId, direction)`, persisted in `state/copy_state.json`, survives restarts |
 | `max_copies_per_cycle` | `3` | spreads risk across polls |
+| `confluence` | `>=2` holders | membership of a same-direction leaders-book `confluence[]` group relaxes the gate to `0.45` and tags alerts `[CONFLUENCE xN]` |
+| `max_open_copies_per_trader` | `5` | per-leader allocation cap (`TraderCopiesLedger`, `state/copycat_trader_copies.json`) |
+| `max_heat_pct` | `35.0` | gross open notional ceiling (% equity); crossing it FIFO-evicts the OLDEST paper copies first (`[COPYCAT-HEAT]` alert) |
+
+**Exit copying:** every cycle with open copies consumes `/feed`
+`type=close` events (50 rows scanned); a matching paper copy closes at the
+leader's close price, P&L lands in `broker.realized_pnl`, alert
+`[COPYCAT-CLOSE]`. Event ids are deduped in `state/copy_state.json`
+so each feed event acts exactly once.
+
+**Performance** (benchmarked with `scripts/copycat_perf.py`, see
+`docs/copycat_perf_results.md`): median poll cycle **3378 ms → 324 ms**
+(-90%) via a pooled `requests.Session`, 300 s health memoization,
+ETag/sha256 leaders-book delta skipping, a 24 h disk symbol cache, and a
+360 s `/feed` memo sized to outrun the 300 s poll cadence.
+
+**Resilience:** 5 consecutive failed cycles trip a circuit breaker (10 min
+silent pause, one alert, half-open probe); all JSON state is saved
+atomically with a one-generation `.bak` and transparently restored on
+parse errors (corrupted files are quarantined, never fatal).
 
 **Env vars**
 
@@ -191,12 +211,12 @@ Example live cycle (2026-12-07, dry-run alerts):
 
 **Honest status**
 
-- [x] Rule-engine filters + sizing math unit-tested (40/40 offline, keyless)
-- [x] Live `--once` cycle verified repeatedly: healthy poll, 3 paper copies fired, state reload + cross-restart dedup verified
+- [x] Rule-engine filters + sizing math unit-tested (118 tests green, keyless)
+- [x] Live `--once` cycle verified repeatedly: healthy poll, paper copies fired, state reload + cross-restart dedup verified
 - [x] Payload shapes probed live and baked into fixtures (win-rate computed, not provided by API)
-- [ ] Exits: copies are entries only today — no leader-exit/close copying yet (`/feed` `type=close` events look suitable; not wired)
+- [x] Exit copying: `/feed` close events close matching paper copies ([COPYCAT-CLOSE], realized P&L, event-id dedup) — fired live 2026-12-07 (BTC-PAPER)
+- [x] Confluence bonus, per-leader copy cap, portfolio heat governor with FIFO eviction ([CONFLUENCE x7] observed live)
 - [ ] Telegram live-send untested (no bot token configured during dev; transport is the battle-tested `Notifier`)
-- [ ] Single-cycle latency ~35 extra `/assets` pages on cold start (cached afterwards; only on first poll)
 
 ## Strategy glue
 

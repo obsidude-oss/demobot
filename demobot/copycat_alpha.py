@@ -564,8 +564,14 @@ class AlphaCopyEngine(CopyRuleEngine):
         return scored
 
     def process(self, positions: list, broker, notifier=None,
-                now: float | None = None) -> list:
-        """Exits first, then heat gate, then top-K entry delegation."""
+                now: float | None = None,
+                confluence_idx: dict | None = None) -> list:
+        """Exits first, then heat gate, then top-K entry delegation.
+
+        confluence_idx is accepted for core-API parity (the alpha scorer
+        ranks its own confluence component); when supplied it also feeds
+        the core engine's relaxed win-rate gate during entry delegation.
+        """
         now = now if now is not None else time.time()
         exits = self.run_exits(broker, notifier=notifier, now=now)
         usable = self._usable_marks()
@@ -590,7 +596,8 @@ class AlphaCopyEngine(CopyRuleEngine):
                 top = [p for _s, p in scored]      # 0 = unlimited (legacy)
         else:
             top = list(positions)                  # disabled: legacy behavior
-        entries = super().process(top, broker, notifier=notifier, now=now)
+        entries = super().process(top, broker, notifier=notifier, now=now,
+                                  confluence_idx=confluence_idx)
         return exits + entries
 
 

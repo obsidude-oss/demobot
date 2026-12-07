@@ -211,6 +211,7 @@ class CentaurClient:
             Path(__file__).resolve().parents[1] / "state"
             / "assets_symbol_cache.json")
         self.last_assets_source: str | None = None   # disk|memory|network
+        self._feed_memo: dict | None = None          # {at, payload}
 
     # key never leaks: hide it in repr/str
     def __repr__(self) -> str:
@@ -359,6 +360,23 @@ class CentaurClient:
         if asset_ids:
             params["assetId"] = ",".join(str(a) for a in asset_ids)
         return self._get("/feed", params)
+
+    def feed_cached(self, limit: int = 50,
+                    ttl_sec: float = 360.0) -> tuple[dict, bool]:
+        """/feed payload memoized per ttl window (the endpoint is slow).
+
+        Returns (payload, fetched_now).  /feed costs seconds per call while
+        close events are low-frequency; ttl (default 6min) deliberately
+        exceeds the daemon's default 300s poll interval so at most every
+        other cycle pays the feed latency.  The close-event dedup store
+        guarantees exactly-once exits regardless of staleness.
+        """
+        now = time.monotonic()
+        if self._feed_memo and (now - self._feed_memo["at"]) < ttl_sec:
+            return self._feed_memo["payload"], False
+        payload = self.feed(limit=limit)
+        self._feed_memo = {"at": now, "payload": payload}
+        return payload, True
 
     def leader_positions(self, delta: bool = True) -> list[TraderPosition]:
         """Fetch + normalize in one call (what CopyCat polls).

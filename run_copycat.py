@@ -72,10 +72,11 @@ def run_cycle(client: CentaurClient, engine: CopyRuleEngine,
     closed = []
     if broker.positions:
         try:
+            feed_payload, feed_fetched = client.feed_cached(limit=FEED_LIMIT)
             close_syms = {p.asset_id: p.symbol() for p in positions
                           if p.asset_id is not None and p.asset_symbol}
             closes = engine.process_exits(
-                extract_close_events(client.feed(limit=FEED_LIMIT)),
+                extract_close_events(feed_payload),
                 broker, notifier=notifier, symbol_by_asset=close_syms)
             closed = [c.telegram_line() for c in closes]
         except RuntimeError as exc:

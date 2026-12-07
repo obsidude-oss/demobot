@@ -2285,6 +2285,23 @@ def test_alpha_engine_without_alpha_state_path_still_runs():
     assert len(acts) == 1                             # no tracker file needed
 
 
+def test_centaur_feed_cached_memoizes_slow_endpoint_within_ttl():
+    n_feeds = {"n": 0}
+
+    def handler(url, params, headers, ncalls):
+        if _path_of(url) == "feed":
+            n_feeds["n"] += 1
+            return _FakeResp(200, {"success": True, "data": {"results": []}})
+        return _FakeResp(200, {"success": True})
+
+    c = _fake_client(handler)
+    p1, fresh1 = c.feed_cached(limit=50, ttl_sec=60.0)
+    p2, fresh2 = c.feed_cached(limit=50, ttl_sec=60.0)   # inside TTL window
+    assert fresh1 is True and fresh2 is False
+    assert p1 is p2 and n_feeds["n"] == 1
+    assert c.request_count == 1                          # no second network hit
+
+
 def run_all():
     failures = 0
     skipped = 0
