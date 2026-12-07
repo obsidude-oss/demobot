@@ -59,6 +59,45 @@ max drawdown (peak-to-trough on the equity curve), trade count, closed
 round-trips, win rate, and fee drag. Bundled demo strategy: EMA-fast/slow
 cross with a Wilder-RSI overbought entry guard.
 
+## Testnet execution
+
+`demobot/ccxt_broker.py` provides `CcxtBroker`, a PaperBroker-compatible
+adapter that routes real orders to an exchange **testnet** through
+[ccxt](https://docs.ccxt.com/) (installed via `pip install ccxt`;
+`requirements.txt` already pins it):
+
+```bash
+from demobot.ccxt_broker import CcxtBroker
+b = CcxtBroker()                                      # binance spot testnet
+fill = b.order("BTCUSDT", "buy", 0.001, price=47000)  # Fill-like dict, or None if guarded
+b.positions()                                         # {"BTC/USDT": {free, used, qty, ...}}
+b.equity({"BTC": 47000})                              # quote balance + priced holdings
+```
+
+Environment variables (keys from env only — never hardcoded, never logged;
+copy `.env.example` to `.env`, which is gitignored):
+
+| Variable | Purpose |
+|---|---|
+| `CCXT_API_KEY` | testnet API key (e.g. from testnet.binance.vision) |
+| `CCXT_API_SECRET` | testnet API secret |
+
+Guards mirror `webhook.py`: rejected orders return `None` before touching the
+venue for non-buy/sell sides, `qty <= 0`, unparsable pairs, or size whose cost
+(incl. fee) exceeds the free quote balance from `fetch_balance()`. Orders go
+through ccxt's standard `exchange.set_sandbox_mode(True)` switch, so nothing
+ever touches production funds.
+
+Prove the plumbing (public endpoints only, no keys needed):
+
+```bash
+python scripts/ccxt_smoke.py   # ping + fetch_time + fetch_ticker BTC/USDT → "SMOKE OK"
+```
+
+Without ccxt installed, the module still imports and every pure decision path
+(guards, fill shaping, balance math) is unit-tested offline with a
+`FakeExchange` stub; the ccxt-specific test prints `PASS-skipped`.
+
 ## Strategy glue
 
 `scan_once()` returns dicts like
@@ -80,4 +119,4 @@ plug your own threshold logic into `run_loop()` or call `scan_once()` from a cro
 - [x] Scanner `--once` verified against live candles
 - [x] Webhook executor verified end-to-end (HTTP POST → fill → equity)
 - [x] Backtester harness on historical klines (paginated fetch, PaperBroker replay, report) — unit tests + real 365d BTCUSDT 1d run verified
-- [ ] ccxt live/testnet adapter (next milestone)
+- [x] ccxt testnet adapter (`CcxtBroker`, env-only keys, FakeExchange-stubbed tests, `scripts/ccxt_smoke.py` keyless Binance probe verified)
