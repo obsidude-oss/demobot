@@ -258,6 +258,31 @@ unwind, ADL cascades can break hedged legs mid-flight (2026-10-10: $19B
 liquidated), and capacity is small — top-yield pairs are usually illiquid.
 Round-trip cost (~0.20%) eats weeks of carry at 5% APR: churn is the enemy.
 
+## Fleet Architecture (P1/P4 — see `../vault/ARCHITECTURE.md`)
+
+Swarm of micro-capital paper bots governed by a fleet commander (doc: ARCHITECTURE
+FLORTE v1.0 in the vault). Constitution: $100 capital-per-bot envelope, fee floor
+(round-trip < 40% of TP distance), kill-switch per family, uniform telemetry.
+
+- `demobot/regime.py` — `RegimeDetector`: ADX(14) classifier (SIDEWAYS /
+  TRENDING_UP / TRENDING_DOWN); leaving SIDEWAYS needs 3 consecutive same-direction
+  readings (hysteresis) so whipsaws never strand MR positions.
+- `demobot/mr_farm.py` — `MrFarmBot` (P1 MR-FARM v0): BB(20,2) `z <= -2` dip entries
+  ONLY behind the SIDEWAYS gate; TP at midband cross; stop = 1.5x entry-time
+  bandwidth; fee-floor gate (4bps fees + 2bps slippage modeled); regime-flip
+  flatten tagged `[MRFLIP-CLOSE]`.
+- `demobot/fleet.py` — `FleetCommander`: aggregates member broker equities,
+  fleet drawdown, `FLEET_DD_KILL` (fleet equity strictly below 97% of start ->
+  MR family disabled + alert payload), pause/resume, `snapshot()` for telemetry.
+- `demobot/telemetry.py` — P4 skeleton: `write_snapshot()` appends atomic JSON
+  payloads to weekly buckets `snap_YYYY-Www.json` (ISO week from payload ts).
+- `scripts/mr_farm_scan.py` — live 20-symbol watchlist sweep: prints regime/z/
+  verdict per asset and archives `vault/trades/mr_scan_latest.csv`.
+
+Kill-switch mapping to governance: regime-flip -> `[MRFLIP-CLOSE]` (MR family),
+aggregate drawdown -> `FLEET_DD_KILL` (commander), fee floor -> `fee_gate_ok()`
+(admission criterion). Phases P2 (CARRY), P3 (GRID), P5 (testnet pilot) follow.
+
 ## Strategy glue
 
 `scan_once()` returns dicts like

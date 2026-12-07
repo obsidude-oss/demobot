@@ -3616,6 +3616,47 @@ def test_telemetry_creates_missing_nested_dirs():
         assert os.path.isfile(p)
 
 
+# ===========================================================================
+# MR-FARM SCAN SCRIPT — offline verdict logic + CSV writer
+# ===========================================================================
+import importlib.util as _impspec                       # noqa: E402
+import csv                                              # noqa: E402
+
+_spec = _impspec.spec_from_file_location(
+    "mr_farm_scan", os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "scripts", "mr_farm_scan.py"))
+mrf_scan = _impspec.module_from_spec(_spec)
+_spec.loader.exec_module(mrf_scan)
+
+
+def test_scan_analyze_verdict_matrix():
+    flat = [100.0] * 20                                  # warm-up -> SIDEWAYS
+    r = mrf_scan.analyze("SC1USDT", flat * 1, flat, flat)
+    assert r["verdict"] == "WAIT" and r["regime"] == "SIDEWAYS"
+    dip = [100.0] * 19 + [90.0]                          # z = -4.359: armed
+    r2 = mrf_scan.analyze("SC2USDT", dip, dip, dip)
+    assert r2["verdict"] == "ARMED-LONG" and r2["gate_ok"] is True
+    micro = [100.0] * 19 + [99.7]                        # z armed, gate blocks
+    r3 = mrf_scan.analyze("SC3USDT", micro, micro, micro)
+    assert r3["verdict"] == "GATE-BLOCKED" and r3["gate_ok"] is False
+    ramp = [100.0 + i for i in range(40)]                # trending -> family OFF
+    r4 = mrf_scan.analyze("SC4USDT", ramp, ramp, ramp)
+    assert r4["verdict"] == "OFF" and r4["regime"] == "TRENDING_UP"
+
+
+def test_scan_csv_writer_roundtrip():
+    rows = [{"symbol": "XUSDT", "regime": "SIDEWAYS", "adx": 12.5,
+             "z": -2.31, "mid": 99.5, "gate_ok": True, "verdict": "ARMED-LONG"},
+            {"symbol": "YUSDT", "regime": "TRENDING_UP", "adx": 41.0,
+             "z": None, "mid": None, "gate_ok": False, "verdict": "OFF"}]
+    with _tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "sub", "mr_scan_latest.csv")
+        mrf_scan.write_csv(path, rows)
+        back = list(csv.DictReader(open(path, encoding="utf-8")))
+    assert back[0]["symbol"] == "XUSDT" and back[0]["gate_ok"] == "True"
+    assert back[1]["z"] == "" and back[1]["verdict"] == "OFF"
+
+
 def run_all():
     failures = 0
     skipped = 0
