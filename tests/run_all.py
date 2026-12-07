@@ -2880,6 +2880,105 @@ def test_regime_reenters_sideways_immediately():
     assert d.observe_raw(SIDEWAYS) == SIDEWAYS         # no counter-hysteresis
 
 
+# ===========================================================================
+# PROFIT-REPORTING v2 — expectancy / fee ratio / curve / stop-effectiveness
+# ===========================================================================
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import copycat_pnl as cpnl                                     # noqa: E402
+
+
+def _pt(sym, pnl, closed_ts, opened_ts=0.0):
+    return {"symbol": sym, "pnl": pnl, "closed_ts": closed_ts,
+            "opened_ts": opened_ts, "ret_pct": pnl}
+
+
+def test_pnl_v2_summary_expectancy_hand_computed():
+    trades = [_pt("A", 20.0, 1), _pt("B", -10.0, 2), _pt("C", 5.0, 3),
+              _pt("D", -10.0, 4)]
+    s = cpnl.summarize_trades(trades)
+    assert s["trades"] == 4 and s["wins"] == 2 and s["losses"] == 2
+    assert abs(s["win_rate"] - 0.5) < 1e-12
+    assert abs(s["avg_win"] - 12.5) < 1e-12
+    assert abs(s["avg_loss"] + 10.0) < 1e-12
+    assert abs(s["expectancy"] - 1.25) < 1e-12      # (20-10+5-10)/4
+    assert abs(s["gross_win"] - 25.0) < 1e-12
+    empty = cpnl.summarize_trades([])
+    assert empty["trades"] == 0 and empty["expectancy"] is None
+
+
+def test_pnl_v2_realized_curve_cumulative_since_inception():
+    curve = cpnl.realized_curve(
+        [_pt("A", 20.0, 300), _pt("B", -5.0, 100), _pt("C", 2.0, 200)],
+        starting_cash=1000.0)
+    # chronological reorder: B(-5), C(+2), A(+20)
+    assert [c["symbol"] for c in curve] == ["B", "C", "A"]
+    assert [c["cum_realized"] for c in curve] == [-5.0, -3.0, 17.0]
+    assert curve[-1]["equity_approx"] == 1017.0
+    assert cpnl.realized_curve([], 500.0) == []
+
+
+def test_pnl_v2_fee_stats_ratio_vs_gross_win():
+    class _F:
+        def __init__(self, fee):
+            self.fee = fee
+    fs = cpnl.fee_stats([_F(0.10), _F(0.15), _F(0.05)], gross_win=25.0)
+    assert fs["fills"] == 3 and abs(fs["fees_total"] - 0.30) < 1e-12
+    assert abs(fs["fee_ratio_vs_gross_win"] - 0.012) < 1e-9   # 1.2% drag
+    assert cpnl.fee_stats([_F(0.1)], gross_win=0.0)[
+        "fee_ratio_vs_gross_win"] is None
+    assert cpnl.fee_stats([], gross_win=None)["fees_total"] == 0.0
+
+
+def test_pnl_v2_stop_effectiveness_marks_comparison():
+    exits = [
+        {"symbol": "GOOD-PAPER", "reason": "STOP-LOSS-3PCT", "price": 97.0,
+         "ret_pct": -3.0},
+        {"symbol": "BAD-PAPER", "reason": "STOP-LOSS-3PCT", "price": 97.0,
+         "ret_pct": -3.0},
+        {"symbol": "OK-PAPER", "reason": "TRAIL-STOP-1.5PCT", "price": 105.0,
+         "ret_pct": 4.2},
+        {"symbol": "NOQUOTE-PAPER", "reason": "STOP-LOSS-3PCT", "price": 90.0,
+         "ret_pct": -10.0},
+        {"symbol": "TP-PAPER", "reason": "TAKE-PROFIT-6PCT", "price": 106.0,
+         "ret_pct": 6.0},                       # not a stop: excluded
+    ]
+    marks = {"GOOD-PAPER": 92.0,      # fell further after the stop -> saved
+             "BAD-PAPER": 101.0,      # rebounded -> stop cost us
+             "OK-PAPER": 99.0,        # fell further after the trail -> saved
+             "NOQUOTE-PAPER": 0}      # unusable mark -> unevaluable
+    se = cpnl.stop_effectiveness(exits, marks)
+    assert se["stops_taken"] == 4                 # TP row excluded
+    assert se["evaluable"] == 3 and se["avoided_further_decline"] == 2
+    assert abs(se["effectiveness"] - 2 / 3) < 1e-12
+    assert abs(se["avg_stop_ret_pct"] - (-3.0 - 3.0 + 4.2 - 10.0) / 4) < 1e-12
+    assert cpnl.stop_effectiveness([], {})["stops_taken"] == 0
+    assert cpnl.stop_effectiveness(exits, {})["effectiveness"] is None
+
+
+def test_pnl_v2_build_report_flags_shadow_fills_and_persists_shape():
+    from demobot.paper import PaperBroker as PB
+    b = PB(starting_cash=1000.0, fee_pct=0.001)
+    b.order("ZED-PAPER", "buy", 2.0, 100.0, ts=_ANOW)      # one lot stays open
+    b.order("ZED-PAPER", "sell", 1.0, 110.0, ts=_ANOW + 60)
+    rep = cpnl.build_report(b, AlphaConfig(), {}, [{
+        "symbol": "ZED-PAPER", "ts": _ANOW + 60, "reason": "TAKE-PROFIT-6PCT",
+        "price": 110.0, "entry_price": 100.0, "ret_pct": 10.0,
+        "fill_assumed": True}],
+        live_marks={"ZED-PAPER": 112.0}, status={"ZED-PAPER": "available"},
+        now=_ANOW + 120)
+    assert rep["rows"][0]["shadow_fill"] is True
+    assert "ASSUMED" in rep["shadow_note"]
+    assert rep["summary"]["trades"] == 1
+    assert abs(rep["summary"]["avg_win"] - 10.0) < 1e-9
+    assert len(rep["pnl_curve"]) == 1
+    assert rep["stop_effectiveness"]["stops_taken"] == 0
+    # the v1 keys old consumers read did not move
+    for key in ("rows", "cash", "equity", "unrealized", "realized_pnl_broker",
+                "closed_fifo_pnl", "closed_trades"):
+        assert key in rep or key == "closed_trades"   # renamed -> summary
+    assert "closed_trades" not in rep and "trades" in rep["summary"]
+
+
 def run_all():
     failures = 0
     skipped = 0

@@ -1,0 +1,20 @@
+SYMBOL                    QTY        ENTRY         MARK     UNRL$    RET%    AGE  EXITS
+---------------------------------------------------------------------------------------
+SOL-PAPER            3.232913        61.86        59.98     -6.08   -3.04  11.9h  STOP-HIT
+AAVE-PAPER           2.306535        86.67        84.21     -5.67   -2.84  11.9h  -
+CL-PAPER             1.423807       140.46      136.925     -5.03   -2.52  11.9h  -
+ETH-PAPER            0.134619      1484.98      1449.56     -4.77   -2.39  11.9h  -
+RSP-PAPER            0.909536       219.69       217.99     -1.55   -0.77  11.5h  -
+SP500-PAPER          0.275551       725.15      719.625     -1.52   -0.76  11.5h  -
+TRUMP-PAPER        269.293865        0.742        0.744     +0.54   +0.27  11.5h  -
+GOOGL-PAPER          0.700692        285.3      288.835     +2.48   +1.24  11.9h  -
+---------------------------------------------------------------------------------------
+cash=8307.69 market=1577.54 equity=9885.23 (start 10000.00, total -114.77)
+unrealized=-21.61 | open winners=2/8
+closed round-trips=7 fifo_pnl=-88.86 (broker realized=-88.86)
+avg win=+0.00 avg loss=-12.69 expectancy/trade=-12.69
+realized PnL curve since inception: 2026-12-07 06:03 (-7.21) -> 2026-12-07 17:23 (-88.86) (7 closed legs)
+fees paid=4.31 over 21 fills | fee ratio n/a (no gross win yet)
+stop-effectiveness: 0 stops taken, none evaluable vs live marks
+win-rate so far: 0/7 = 0.0%
+# SHADOW: every fill ASSUMED @ Centaur currentPrice (mid-ish, no bid/ask or queue modeling) -> all figures optimistic by up to the effective spread; realized slippage cannot be measured on paper fills

@@ -1,0 +1,193 @@
+{
+ "generated_at": 1796664956.50313,
+ "shadow_note": "SHADOW: every fill ASSUMED @ Centaur currentPrice (mid-ish, no bid/ask or queue modeling) -> all figures optimistic by up to the effective spread; realized slippage cannot be measured on paper fills",
+ "rows": [
+  {
+   "symbol": "SOL-PAPER",
+   "qty": 3.232913,
+   "entry": 61.86,
+   "mark": 59.98,
+   "mark_status": "live",
+   "unrealized": -6.077876440000008,
+   "ret_pct": -3.0391205948916977,
+   "age": "11.9h",
+   "exits": "STOP-HIT",
+   "opened_ts": 1796622062.860935,
+   "shadow_fill": true
+  },
+  {
+   "symbol": "CL-PAPER",
+   "qty": 1.423807,
+   "entry": 140.46,
+   "mark": 136.925,
+   "mark_status": "live",
+   "unrealized": -5.033157744999995,
+   "ret_pct": -2.5167307418482054,
+   "age": "11.9h",
+   "exits": "-",
+   "opened_ts": 1796622062.860935,
+   "shadow_fill": true
+  },
+  {
+   "symbol": "GOOGL-PAPER",
+   "qty": 0.700692,
+   "entry": 285.2998,
+   "mark": 288.835,
+   "mark_status": "live",
+   "unrealized": 2.4770863583999825,
+   "ret_pct": 1.2391175878847305,
+   "age": "11.9h",
+   "exits": "-",
+   "opened_ts": 1796622215.2094078,
+   "shadow_fill": true
+  },
+  {
+   "symbol": "ETH-PAPER",
+   "qty": 0.134619,
+   "entry": 1484.98,
+   "mark": 1449.56,
+   "mark_status": "live",
+   "unrealized": -4.768204980000009,
+   "ret_pct": -2.385217309324039,
+   "age": "11.9h",
+   "exits": "-",
+   "opened_ts": 1796622215.2094078,
+   "shadow_fill": true
+  },
+  {
+   "symbol": "AAVE-PAPER",
+   "qty": 2.306535,
+   "entry": 86.67,
+   "mark": 84.21,
+   "mark_status": "live",
+   "unrealized": -5.6740761000000175,
+   "ret_pct": -2.838352371062658,
+   "age": "11.9h",
+   "exits": "-",
+   "opened_ts": 1796622215.2094078,
+   "shadow_fill": true
+  },
+  {
+   "symbol": "SP500-PAPER",
+   "qty": 0.275551,
+   "entry": 725.15,
+   "mark": 719.62545,
+   "mark_status": "live",
+   "unrealized": -1.5222952770499936,
+   "ret_pct": -0.7618492725642967,
+   "age": "11.5h",
+   "exits": "-",
+   "opened_ts": 1796623385.024904,
+   "shadow_fill": true
+  },
+  {
+   "symbol": "RSP-PAPER",
+   "qty": 0.909536,
+   "entry": 219.69,
+   "mark": 217.99,
+   "mark_status": "live",
+   "unrealized": -1.5462111999999897,
+   "ret_pct": -0.7738176521462026,
+   "age": "11.5h",
+   "exits": "-",
+   "opened_ts": 1796623385.024904,
+   "shadow_fill": true
+  },
+  {
+   "symbol": "TRUMP-PAPER",
+   "qty": 269.293865,
+   "entry": 0.742,
+   "mark": 0.744,
+   "mark_status": "live",
+   "unrealized": 0.5385877300000005,
+   "ret_pct": 0.26954177897573484,
+   "age": "11.5h",
+   "exits": "-",
+   "opened_ts": 1796623385.024904,
+   "shadow_fill": true
+  }
+ ],
+ "cash": 8307.688950949849,
+ "market_value": 1577.53879959795,
+ "equity": 9885.227750547798,
+ "starting_cash": 10000.0,
+ "unrealized": -21.606147653650034,
+ "realized_pnl_broker": -88.85710366503504,
+ "closed_fifo_pnl": -88.85710366503504,
+ "summary": {
+  "trades": 7,
+  "wins": 0,
+  "losses": 7,
+  "win_rate": 0.0,
+  "avg_win": null,
+  "avg_loss": -12.693871952147862,
+  "expectancy": -12.693871952147862,
+  "gross_win": 0,
+  "gross_loss": -88.85710366503504
+ },
+ "pnl_curve": [
+  {
+   "closed_ts": 1796623385.02447,
+   "symbol": "BTC-PAPER",
+   "trade_pnl": -7.205126397843056,
+   "cum_realized": -7.205126397843056,
+   "equity_approx": 9992.794873602157
+  },
+  {
+   "closed_ts": 1796664190.1151054,
+   "symbol": "HYPE-PAPER",
+   "trade_pnl": -14.858445240000005,
+   "cum_realized": -22.06357163784306,
+   "equity_approx": 9977.936428362156
+  },
+  {
+   "closed_ts": 1796664190.1151054,
+   "symbol": "HYPE-PAPER",
+   "trade_pnl": -12.161548980000003,
+   "cum_realized": -34.22512061784306,
+   "equity_approx": 9965.774879382157
+  },
+  {
+   "closed_ts": 1796664190.1151054,
+   "symbol": "PUMP-PAPER",
+   "trade_pnl": -6.6914498140919925,
+   "cum_realized": -40.91657043193506,
+   "equity_approx": 9959.083429568065
+  },
+  {
+   "closed_ts": 1796664190.1151054,
+   "symbol": "ANT-PAPER",
+   "trade_pnl": -12.11429544810001,
+   "cum_realized": -53.030865880035066,
+   "equity_approx": 9946.969134119965
+  },
+  {
+   "closed_ts": 1796664190.1151054,
+   "symbol": "CRWD-PAPER",
+   "trade_pnl": -20.50473666,
+   "cum_realized": -73.53560254003506,
+   "equity_approx": 9926.464397459966
+  },
+  {
+   "closed_ts": 1796664190.1151054,
+   "symbol": "PANW-PAPER",
+   "trade_pnl": -15.321501124999978,
+   "cum_realized": -88.85710366503504,
+   "equity_approx": 9911.142896334964
+  }
+ ],
+ "fees": {
+  "fills": 21,
+  "fees_total": 4.3089981335147085,
+  "fee_ratio_vs_gross_win": null
+ },
+ "stop_effectiveness": {
+  "stops_taken": 0,
+  "evaluable": 0,
+  "avoided_further_decline": 0,
+  "effectiveness": null,
+  "avg_stop_ret_pct": null
+ },
+ "curve_first": "2026-12-07 06:03 (-7.21)",
+ "curve_last": "2026-12-07 17:23 (-88.86)"
+}
