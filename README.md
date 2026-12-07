@@ -137,6 +137,67 @@ Without ccxt installed, the module still imports and every pure decision path
 (guards, fill shaping, balance math) is unit-tested offline with a
 `FakeExchange` stub; the ccxt-specific test prints `PASS-skipped`.
 
+## CopyCat TG (Centaur Builder Challenge entry)
+
+Social-copy paper trading driven by Centaur's Leaders Book
+(`https://api.centaur.io/v2/signals/leaders-book`).  Every poll cycle the bot
+fetches the ranked leaders' open books, normalizes each open position into a
+`TraderPosition`, filters it, sizes it as a fixed slice of paper equity,
+executes it on `PaperBroker`, and fires a Telegram alert (console-printed in
+dry-run).  Centaur data is the core signal source; the paper broker + TG
+alerts close the loop end-to-end.
+
+**What one cycle does:** health probe → leaders-book fetch (~29 leaders /
+~290 open positions observed live) → optional id→symbol join from
+`/assets` (fills `ANT-PAPER`, `BTC-PAPER`, … ; falls back to
+`ASSET<ID>-PAPER`) → filter → sizing → paper fill → alert → state flush.
+
+**Copy rules** (`CopyRules`, CLI-overridable):
+
+| Filter | Default | Notes |
+|---|---|---|
+| `longs_only` | `True` | short leader positions are skipped |
+| `min_win_rate` | `0.55` | win-rate is NOT in the payload; computed per leader as the share of their priced book with positive `openReturnPercent`. Leaders with no priced rows are skipped (`require_win_rate`) |
+| `max_position_pct` | `2.0` | % of current paper equity per copy, floored to 6dp |
+| `min_notional_usd` | `5.0` | dust guard |
+| `dedup` | 168 h TTL | key `(traderId, assetId, direction)`, persisted in `state/copy_state.json`, survives restarts |
+| `max_copies_per_cycle` | `3` | spreads risk across polls |
+
+**Env vars**
+
+| Var | Required | Meaning |
+|---|---|---|
+| `CENTAUR_API_KEY` | yes* | Centaur API key; *falls back to parsing `../secrets/centaur.env` (kept OUTSIDE the repo, never committed/logged) |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | no | without them the Notifier dry-runs to stdout |
+
+**Run**
+
+```bash
+python run_copycat.py --once                 # single poll (cron-able) — verified live
+python run_copycat.py --interval 300         # poll loop, every 5 min
+python run_copycat.py --once --verbose --min-win-rate 0.6 --max-position-pct 1.5
+```
+
+State lands in `state/copycat_broker.json` (broker: cash, positions, fills)
+and `state/copy_state.json` (dedup registry); both are gitignored.
+
+Example live cycle (2026-12-07, dry-run alerts):
+
+```
+[poll] Centaur healthy via /feed | leaders=29 | open positions=292 | symbols known=292/292
+[alert:dry] [COPYCAT] trader=578 asset=ANT-PAPER BUY qty=1.61963 @ 123.485 (leader entry ref 121.005) paper equity after=9999.40  # fill fee 0.2000
+[poll] filterable longs=274 shorts=18 | copies fired=3 | paper equity=9999.40 ...
+```
+
+**Honest status**
+
+- [x] Rule-engine filters + sizing math unit-tested (40/40 offline, keyless)
+- [x] Live `--once` cycle verified repeatedly: healthy poll, 3 paper copies fired, state reload + cross-restart dedup verified
+- [x] Payload shapes probed live and baked into fixtures (win-rate computed, not provided by API)
+- [ ] Exits: copies are entries only today — no leader-exit/close copying yet (`/feed` `type=close` events look suitable; not wired)
+- [ ] Telegram live-send untested (no bot token configured during dev; transport is the battle-tested `Notifier`)
+- [ ] Single-cycle latency ~35 extra `/assets` pages on cold start (cached afterwards; only on first poll)
+
 ## Strategy glue
 
 `scan_once()` returns dicts like

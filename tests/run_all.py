@@ -669,6 +669,264 @@ def test_race_session_min_notional_guard():
     assert r["orders"] == []
 
 
+# ===========================================================================
+# CopyCat TG (Centaur Builders Challenge): rule filters, sizing math,
+# dedup-TTL store, and leaders-book normalization — all OFFLINE.  Every
+# fixture mirrors the REAL live payload shape probed on 2026-12-07
+# (portfolios[].positions[]{direction, openPrice, openReturnPercent, ...});
+# no live API key is ever loaded in tests.
+# ===========================================================================
+import tempfile                                    # noqa: E402
+import os                                          # noqa: E402
+from demobot.centaur_client import (CentaurClient, TraderPosition,  # noqa: E402
+                                    load_centaur_key,
+                                    normalize_leaders_book)
+from demobot.copycat import (CopyRuleEngine, CopyRules,            # noqa: E402
+                             CopySignalStore, CopyAction)
+
+
+def _mk_pos(trader, asset, side, entry=100.0, cur=110.0, ret=10.0,
+            wr=0.8, rank=1, pid=1, status="available"):
+    return TraderPosition(trader_id=trader, trader_rank=rank,
+                          median_return_pct=20.0, evaluated_count=5,
+                          win_rate=wr, asset_id=asset,
+                          asset_symbol=f"A{asset}", side=side,
+                          entry_ref=pid, entry_price=entry,
+                          opened_at="2026-01-01T00:00:00Z",
+                          current_price=cur, quoted_at="2026-12-07T00:00:00Z",
+                          price_status=status, return_pct=ret)
+
+
+def _engine(store_ttl=7 * 24 * 3600, **rule_kw):
+    rules = CopyRules(**rule_kw)
+    return CopyRuleEngine(rules, store=None)
+
+
+def test_copycat_rule_rejects_short_when_longs_only():
+    eng = _engine(longs_only=True)
+    short = _mk_pos(1, 100, "short")
+    ok, why = eng.passes_filters(short, equity=10_000.0, now=0)
+    assert not ok and "short" in why, why
+    # and accepts the mirror-image long
+    ok2, why2 = eng.passes_filters(_mk_pos(1, 100, "long"),
+                                   equity=10_000.0, now=0)
+    assert ok2, why2
+
+
+def test_copycat_rule_rejects_leader_below_min_win_rate():
+    eng = _engine(min_win_rate=0.55)
+    weak = _mk_pos(7, 100, "long", wr=0.40)
+    ok, why = eng.passes_filters(weak, equity=10_000.0, now=0)
+    assert not ok and "win-rate" in why, why
+    edge = _mk_pos(7, 101, "long", wr=0.55)     # boundary passes
+    ok2, _ = eng.passes_filters(edge, equity=10_000.0, now=0)
+    assert ok2
+    # no win-rate derivable and required -> reject
+    none_wr = _mk_pos(7, 102, "long", wr=None)
+    ok3, why3 = eng.passes_filters(none_wr, equity=10_000.0, now=0)
+    assert not ok3 and "no win-rate" in why3, why3
+
+
+def test_copycat_rule_rejects_duplicate_within_ttl():
+    store = CopySignalStore(tempfile.mktemp(suffix=".json"),
+                            ttl_sec=1_000.0)
+    eng = CopyRuleEngine(CopyRules(min_win_rate=0.0), store=store)
+    p = _mk_pos(3, 55, "long")
+    ok, _ = eng.passes_filters(p, equity=10_000.0, now=1_000.0)
+    assert ok
+    store.mark(p.dup_key(), ts=1_000.0)
+    ok2, why2 = eng.passes_filters(p, equity=10_000.0, now=1_500.0)
+    assert not ok2 and "already copied" in why2, why2
+    # same trader/asset but SHORT key differs -> not a duplicate
+    other_side = _mk_pos(3, 55, "short", wr=0.9)
+    eng2 = CopyRuleEngine(CopyRules(min_win_rate=0.0, longs_only=False),
+                          store=store)
+    ok3, _ = eng2.passes_filters(other_side, equity=10_000.0, now=1_500.0)
+    assert ok3
+
+
+def test_copycat_state_ttl_expiry_and_persist_roundtrip():
+    import time as _t
+    path = tempfile.mktemp(suffix=".json")
+    store = CopySignalStore(path, ttl_sec=100.0)
+    now0 = _t.time()                       # persistence expiry is wall-clock
+    store.mark(("t", "a", "long"), ts=now0 - 30.0)     # fresh for 70 more s
+    store.mark(("t2", "b", "short"), ts=now0 - 200.0)  # already stale
+    assert store.seen_recently(("t", "a", "long"), now=now0 + 40.0)
+    assert ("t2", "b", "short") in store.seen          # stale but not yet purged
+    store.save()
+    reopened = CopySignalStore(path, ttl_sec=100.0)     # expired dropped on load
+    assert ("t2", "b", "short") not in reopened.seen
+    assert ("t", "a", "long") in reopened.seen
+    assert reopened.seen_recently(("t", "a", "long"), now=now0 + 69.9)
+    assert not reopened.seen_recently(("t", "a", "long"),
+                                      now=now0 + 71.0)  # 101s > TTL, lazy pop
+
+
+def test_copycat_sizing_math_hand_computed():
+    # notional = 10_000 * 2% = 200; 200/409.005 = 0.48899158... -> floor to
+    # 6dp = 0.488991 (0.488991*409.005 = 199.99958 <= 200, never overshoots)
+    q = CopyRuleEngine.size_qty(10_000.0, 2.0, 409.005)
+    assert q == 0.488991, q
+    # ceil-of-float never slips in: exact-division cases stay exact
+    assert CopyRuleEngine.size_qty(1_000.0, 2.0, 20.0) == 1.0
+    assert CopyRuleEngine.size_qty(1_000.0, 2.0, 8.0) == 2.5
+    assert CopyRuleEngine.size_qty(0, 2.0, 10.0) == 0.0
+    assert CopyRuleEngine.size_qty(1_000.0, 0.0, 10.0) == 0.0
+    # end-to-end: equity 10_000, 2% -> 200 USD notional, fee 0.1% charged
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.001)
+    eng = _engine()
+    acts = eng.process([_mk_pos(1, 42, "long", entry=380.0, cur=400.0)],
+                       b, notifier=None, now=1.0)
+    assert len(acts) == 1
+    a = acts[0]
+    expect_qty = int(200.0 / 400.0 * 1e6) / 1e6        # 0.5 exactly
+    assert abs(a.qty - expect_qty) < 1e-12 and a.asset == "A42-PAPER"
+    assert abs(b.cash - (10_000 - 0.5 * 400.0 * 1.001)) < 1e-9
+    assert abs(a.equity_after - (10_000 - 0.2)) < 1e-9   # cash 9799.8 + 200 mkt
+    assert abs(b.equity({"A42-PAPER": 400.0}) -
+               (10_000 - 0.2)) < 1e-9                    # fee is the only drag
+    # alert line carries every judged field
+    line = a.telegram_line()
+    for frag in ("trader=1", "asset=A42-PAPER", "BUY", "qty=0.5", "@ 400",
+                 "entry ref 380", "equity after"):
+        assert frag in line, line
+
+
+def test_copycat_pipeline_full_flow_fees_and_dedup_in_process():
+    path = tempfile.mktemp(suffix=".json")
+    store = CopySignalStore(path, ttl_sec=10_000.0)
+    eng = CopyRuleEngine(CopyRules(min_win_rate=0.55), store=store)
+    b = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    # short (filtered), pricey-but-clean long, weak long -> 1 order fired
+    pxs = [110.0, 210.0, 350.0, 410.0, 320.0, 30.0]   # 4/6 winners = 0.667
+    strong = TraderPosition(trader_id=9, trader_rank=1, median_return_pct=99.0,
+                            evaluated_count=6, win_rate=2 / 3,
+                            asset_id=900, asset_symbol="GOOD", side="long",
+                            entry_ref=11, entry_price=100.0,
+                            current_price=200.0, price_status="available",
+                            return_pct=100.0)
+    weak = _mk_pos(9, 901, "long", cur=200.0, wr=0.3)
+    shorty = _mk_pos(9, 902, "short", cur=200.0, wr=0.9)
+    dead = _mk_pos(9, 903, "long", cur=200.0, status="stale")
+    acts = eng.process([strong, weak, shorty, dead], b, notifier=None, now=5.0)
+    assert len(acts) == 1 and acts[0].asset == "GOOD-PAPER"
+    # 2% of 1_000 = 20 USD @200 -> 0.1 GOOD shares
+    assert abs(b.fills[0].qty - 0.1) < 1e-12
+    # second identical cycle: dedup kills the strong position, nothing fires
+    acts2 = eng.process([strong, weak, shorty, dead], b,
+                        notifier=None, now=6.0)
+    assert acts2 == [] and len(b.fills) == 1
+    store.save()
+
+
+def test_copycat_unpriced_position_filtered():
+    eng = _engine(require_win_rate=False)
+    stale = _mk_pos(2, 500, "long", cur=None, ret=None, status="stale")
+    ok, why = eng.passes_filters(stale, equity=10_000.0, now=0)
+    assert not ok and "unpriced" in why, why
+
+
+_CENT_FAKE_BOOK = {
+    "success": True,
+    "requestId": "fake-req-1",
+    "data": {
+        "calculationAt": "2026-12-07T05:36:55.053Z",
+        "coverage": {"requestedAssets": 2, "availableAssets": 2,
+                     "insufficientHistoryAssets": 0, "missingAssets": 0,
+                     "failedAssets": 0},
+        "parameters": {"sampleWindow": "YTD", "evaluationWindow": "30D",
+                       "leaderCount": 2},
+        "portfolios": [
+            {"traderId": 2268, "rank": 1, "medianReturnPercent": 14.71,
+             "evaluatedCount": 5,
+             "positions": [
+                 {"positionId": 497794, "assetId": 749, "direction": "long",
+                  "openPrice": 237.490005, "openedAt": "2024-01-08T09:29:28Z",
+                  "currentPrice": 409.005,
+                  "currentQuoteAt": "2026-12-07T05:35:00Z",
+                  "priceStatus": "available", "openReturnPercent": 72.22},
+                 {"positionId": 548058, "assetId": 1038, "direction": "long",
+                  "openPrice": 323.2275, "openedAt": "2025-03-24T14:40:56Z",
+                  "currentPrice": 158.08,
+                  "currentQuoteAt": "2026-12-05T00:46:00Z",
+                  "priceStatus": "available", "openReturnPercent": -51.09},
+                 {"positionId": 1, "assetId": 900, "direction": "short",
+                  "openPrice": 10.0, "currentPrice": None,
+                  "priceStatus": "stale", "openReturnPercent": None}]},
+            {"traderId": 42, "rank": 2, "medianReturnPercent": -3.2,
+             "evaluatedCount": 2,
+             "positions": [
+                 {"positionId": 500, "assetId": 815, "direction": "short",
+                  "openPrice": 685.17, "openedAt": "2025-01-02T00:00:00Z",
+                  "currentPrice": 623.47,
+                  "currentQuoteAt": "2026-12-07T05:27:00Z",
+                  "priceStatus": "available", "openReturnPercent": -9.0}]},
+            # malformed rows must be skipped, not crash
+            "garbage-string-portfolio",
+            {"no-positions-here": True},
+            {"traderId": 99, "positions": [{"assetId": None}]}]},
+}
+
+
+def test_centaur_normalize_canned_payload_shapes():
+    tps = normalize_leaders_book(_CENT_FAKE_BOOK)
+    # only well-formed, asset-bearing rows survive
+    assert len(tps) == 4
+    a = {(p.trader_id, p.asset_id, p.side): p for p in tps}
+    p1 = a[(2268, 749, "long")]
+    assert p1.entry_ref == 497794
+    assert abs(p1.entry_price - 237.490005) < 1e-9
+    assert abs(p1.current_price - 409.005) < 1e-9
+    assert abs(p1.return_pct - 72.22) < 1e-9
+    assert p1.median_return_pct == 14.71 and p1.evaluated_count == 5
+    # computed win-rate: trader 2268 priced rows 72.22 & -51.09 -> 1/2 = 0.5
+    assert p1.win_rate == 0.5
+    # short copyable book row normalizes symmetrically
+    ps = a[(42, 815, "short")]
+    assert ps.side == "short" and ps.trader_rank == 2
+    # payload with unexpected outer shape degrades to []
+    assert normalize_leaders_book({"success": True}) == []
+    assert normalize_leaders_book(None) == []
+    assert normalize_leaders_book({"data": {"portfolios": "oops"}}) == []
+
+
+def test_centaur_key_loader_env_precedence_and_file_parse():
+    # env wins over file
+    env_backup = os.environ.get("CENTAUR_API_KEY")
+    filefmt = tempfile.NamedTemporaryFile("w", suffix=".env", delete=False)
+    filefmt.write("# comment\nOTHER=x\nCENTAUR_API_KEY=\"from-file\"\n")
+    filefmt.close()
+    os.environ["CENTAUR_API_KEY"] = "from-env"
+    try:
+        assert load_centaur_key(key_file=filefmt.name) == "from-env"
+    finally:
+        if env_backup is None:
+            os.environ.pop("CENTAUR_API_KEY", None)
+        else:
+            os.environ["CENTAUR_API_KEY"] = env_backup
+    # file parsed when env unset: quotes stripped, other lines ignored
+    assert load_centaur_key(key_file=filefmt.name) == "from-file"
+    assert load_centaur_key(key_file="/nonexistent/keys.env") is None
+    # error path mentions paths but never a key value
+    try:
+        CentaurClient(api_key=None, base="http://localhost:1")
+        raise RuntimeError("expected RuntimeError for missing key")
+    except RuntimeError as e:
+        assert "from-file" not in str(e) and "from-env" not in str(e)
+    # client repr/str never leak the key
+    c = CentaurClient(api_key="SEKRIT42", base="http://unit.test")
+    assert "SEKRIT42" not in repr(c) and "SEKRIT42" not in str(c)
+
+
+def test_centaur_dup_key_and_symbol_defaults():
+    p = _mk_pos(5, 0, "long", pid=7)
+    assert p.dup_key() == (5, 0, "long")
+    assert p.symbol() == "A0-PAPER"            # enriched symbol exists
+    anon = TraderPosition(trader_id=9, asset_id=31337, side="long")
+    assert anon.symbol() == "ASSET31337-PAPER"  # defensive fallback
+
+
 def run_all():
     failures = 0
     skipped = 0
