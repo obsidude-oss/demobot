@@ -3571,7 +3571,7 @@ def test_telemetry_buckets_by_iso_week_and_appends():
         p1 = write_snapshot(td, {"ts": 1_796_659_200, "fleet_equity": 99.9})
         p2 = write_snapshot(td, {"ts": "2026-12-07T15:30:00+00:00",
                                  "fleet_equity": 99.7})
-        p3 = write_snapshot(td, {"ts": 1_799_798_400, "note": "wk53"})  # 2026-12-28
+        p3 = write_snapshot(td, {"ts": 1_798_473_600, "note": "wk53"})  # 2026-12-28T00:00Z
         assert os.path.basename(p1) == "snap_2026-W50.json"
         assert p2 == p1                                   # same week -> same file
         assert os.path.basename(p3) == "snap_2026-W53.json"
@@ -3582,7 +3582,7 @@ def test_telemetry_buckets_by_iso_week_and_appends():
 
 
 def test_telemetry_parse_ts_epoch_and_iso_agree():
-    a = parse_ts(1_796_659_200)                            # 2026-12-07T00:00Z
+    a = parse_ts(1_796_601_600)                            # 2026-12-07T00:00Z
     b = parse_ts("2026-12-07T00:00:00Z")
     assert abs(a.timestamp() - b.timestamp()) < 1e-6
     assert week_label("2026-12-07T23:59:59+00:00") == "2026-W50"
