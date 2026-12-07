@@ -3558,6 +3558,64 @@ def test_fleet_snapshot_shape_and_dd_math():
     assert snap["kill_latched"] is False
 
 
+# ===========================================================================
+# TELEMETRY MODULE — weekly snapshot writer (P4 skeleton)
+# ===========================================================================
+import tempfile as _tempfile                             # noqa: E402
+from demobot.telemetry import parse_ts, week_label, write_snapshot  # noqa: E402
+
+
+def test_telemetry_buckets_by_iso_week_and_appends():
+    # 2026-12-07 is Monday of ISO week 50; Dec 28 lands in 2026's 53rd week
+    with _tempfile.TemporaryDirectory() as td:
+        p1 = write_snapshot(td, {"ts": 1_796_659_200, "fleet_equity": 99.9})
+        p2 = write_snapshot(td, {"ts": "2026-12-07T15:30:00+00:00",
+                                 "fleet_equity": 99.7})
+        p3 = write_snapshot(td, {"ts": 1_799_798_400, "note": "wk53"})  # 2026-12-28
+        assert os.path.basename(p1) == "snap_2026-W50.json"
+        assert p2 == p1                                   # same week -> same file
+        assert os.path.basename(p3) == "snap_2026-W53.json"
+        wk50 = json.loads(open(p1, encoding="utf-8").read())
+        assert len(wk50) == 2
+        assert wk50[0]["fleet_equity"] == 99.9
+        assert wk50[1]["fleet_equity"] == 99.7
+
+
+def test_telemetry_parse_ts_epoch_and_iso_agree():
+    a = parse_ts(1_796_659_200)                            # 2026-12-07T00:00Z
+    b = parse_ts("2026-12-07T00:00:00Z")
+    assert abs(a.timestamp() - b.timestamp()) < 1e-6
+    assert week_label("2026-12-07T23:59:59+00:00") == "2026-W50"
+    assert week_label("2027-01-04T00:00:00+00:00") == "2027-W01"
+
+
+def test_telemetry_requires_ts_inside_payload():
+    with _tempfile.TemporaryDirectory() as td:
+        try:
+            write_snapshot(td, {"fleet_equity": 100.0})
+            raise AssertionError("missing ts must raise KeyError")
+        except KeyError:
+            pass
+
+
+def test_telemetry_atomic_write_leaves_no_tmp_litter():
+    with _tempfile.TemporaryDirectory() as td:
+        for i in range(3):
+            write_snapshot(td, {"ts": 1_796_659_200 + i * 3600, "i": i})
+        litter = [f for f in os.listdir(td) if f.endswith(".tmp")]
+        assert litter == []
+        data = json.loads(open(os.path.join(td, "snap_2026-W50.json"),
+                               encoding="utf-8").read())
+        assert [d["i"] for d in data] == [0, 1, 2]
+
+
+def test_telemetry_creates_missing_nested_dirs():
+    with _tempfile.TemporaryDirectory() as td:
+        nested = os.path.join(td, "vault", "perf_snapshots")
+        p = write_snapshot(nested, {"ts": 1_796_659_200, "x": 1})
+        assert os.path.isfile(p)
+
+
 def run_all():
     failures = 0
     skipped = 0
