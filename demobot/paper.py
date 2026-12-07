@@ -1,7 +1,11 @@
 """PaperBroker — simulated order matching with balance/position tracking.
 
 Same interface later maps onto a real venue (ccxt), so strategy code doesn't change.
+State persists to a JSON file so the executor survives restarts without
+losing positions or fill history.
 """
+import json
+import os
 from dataclasses import dataclass, field
 import time
 
@@ -45,6 +49,34 @@ class PaperBroker:
     def unrealized_pnl(self, mark_prices: dict[str, float]) -> float:
         return sum((mark_prices.get(p.symbol, p.entry_price) - p.entry_price) * p.qty
                    for p in self.positions.values())
+
+    # ---------- persistence ----------
+    def to_dict(self) -> dict:
+        return {
+            "starting_cash": self.starting_cash,
+            "fee_pct": self.fee_pct,
+            "cash": self.cash,
+            "realized_pnl": self.realized_pnl,
+            "positions": {s: vars(p) for s, p in self.positions.items()},
+            "fills": [vars(f) for f in self.fills[-500:]],  # cap history file
+        }
+
+    def save(self, path: str) -> None:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.to_dict(), f, indent=1)
+        os.replace(tmp, path)                      # atomic on POSIX
+
+    @classmethod
+    def load(cls, path: str) -> "PaperBroker":
+        with open(path) as f:
+            d = json.load(f)
+        b = cls(starting_cash=d["starting_cash"], fee_pct=d["fee_pct"])
+        b.cash = d["cash"]
+        b.realized_pnl = d["realized_pnl"]
+        b.positions = {s: Position(**pd) for s, pd in d["positions"].items()}
+        b.fills = [Fill(**fd) for fd in d["fills"]]
+        return b
 
     def order(self, symbol: str, side: str, qty: float,
               price: float, ts: float | None = None) -> Fill:

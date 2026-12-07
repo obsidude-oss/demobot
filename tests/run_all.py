@@ -63,6 +63,26 @@ def test_fees_charged():
     assert abs(b.cash - (1000 - 100 * 1.001)) < 1e-6
 
 
+def test_broker_save_load_roundtrip(tmp="/tmp/test-broker-state.json"):
+    import os
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    b = PaperBroker(starting_cash=5000, fee_pct=0.001)
+    b.order("BTCUSDT", "buy", 0.5, 100)
+    b.order("BTCUSDT", "sell", 0.2, 110)
+    b.save(tmp)
+    b2 = PaperBroker.load(tmp)
+    assert abs(b2.cash - b.cash) < 1e-9
+    assert abs(b2.realized_pnl - b.realized_pnl) < 1e-9
+    assert set(b2.positions) == set(b.positions)
+    assert abs(b2.positions["BTCUSDT"].qty -
+               b.positions["BTCUSDT"].qty) < 1e-12
+    assert abs(b2.positions["BTCUSDT"].entry_price -
+               b.positions["BTCUSDT"].entry_price) < 1e-9
+    assert len(b2.fills) == 2
+    os.remove(tmp)
+
+
 def run_all():
     failures = 0
     for name, fn in sorted(globals().items()):
