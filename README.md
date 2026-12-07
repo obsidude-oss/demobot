@@ -13,6 +13,7 @@ endpoints (Binance public REST, CoinGecko, Frankfurter) with graceful fallbacks.
 | `demobot/notifier.py` | Telegram alerts with dry-run console fallback |
 | `demobot/scanner.py` | Live loop: computes RSI per symbol, alerts on oversold/overbought |
 | `demobot/paper.py` | PaperBroker: fills, fees, partial closes, flips, realized/unrealized P&L |
+| `demobot/backtest.py` | Bar-by-bar backtester: paginated Binance klines, strategy interface, PaperBroker replay, performance report |
 | `demobot/webhook.py` | TradingView-style webhook receiver that executes trades (paper mode) |
 | `tests/run_all.py` | Indicator + broker accounting tests |
 
@@ -38,7 +39,25 @@ python -m demobot.webhook &
 curl -X POST localhost:8199/webhook/my-secret \
      -H 'Content-Type: application/json' \
      -d '{"symbol":"BTCUSDT","side":"buy","qty":0.01}'
+
+# 5) backtest the EMA-cross/RSI-guard strategy on a year of daily candles
+python -m demobot.backtest --symbol BTCUSDT --interval 1d --days 365 --capital 10000
+# tweak the demo strategy: --fast 12 --slow 26 --rsi-max 75 --fee-pct 0.001 --json
 ```
+
+## Backtesting
+
+`demobot/backtest.py` replays any strategy callable of the form
+`fn(state) -> {"side": "buy"|"sell"|None, "qty": float|None}` bar-by-bar,
+where `state` carries `{i, ts, symbol, close, cash, position_qty, equity}`.
+History is pulled from Binance public `/api/v3/klines` with automatic
+pagination (1000 candles per request, arbitrary depth), an indicator warm-up
+window is simulated before the measured period, and every fill executes at
+the bar's close through `PaperBroker` (fees included, long-only: sells are
+clamped to holdings). The report prints total return, buy & hold return,
+max drawdown (peak-to-trough on the equity curve), trade count, closed
+round-trips, win rate, and fee drag. Bundled demo strategy: EMA-fast/slow
+cross with a Wilder-RSI overbought entry guard.
 
 ## Strategy glue
 
@@ -60,5 +79,5 @@ plug your own threshold logic into `run_loop()` or call `scan_once()` from a cro
 - [x] Live market data fetch verified
 - [x] Scanner `--once` verified against live candles
 - [x] Webhook executor verified end-to-end (HTTP POST → fill → equity)
+- [x] Backtester harness on historical klines (paginated fetch, PaperBroker replay, report) — unit tests + real 365d BTCUSDT 1d run verified
 - [ ] ccxt live/testnet adapter (next milestone)
-- [ ] Backtester harness on historical klines
