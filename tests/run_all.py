@@ -6,6 +6,8 @@ Requirements:
 Run: python -m tests.run_all
 Skippable tests print PASS-skipped when their dependency is missing.
 """
+import math
+import random
 import sys
 from pathlib import Path
 
@@ -17,6 +19,8 @@ from demobot.backtest import (ClosedTradeLog, ema_cross_strategy,
                               max_drawdown_pct, run_backtest)
 from demobot.ccxt_broker import (HAS_CCXT, CcxtBroker, equity_from_balance,
                                  positions_from_balance, to_ccxt_symbol)
+from demobot.bot_race import (RaceConfig, RaceResult, RaceSession,
+                              HybridMomentumMeanRevrt, run_race)
 
 
 class _Skip(AssertionError):
@@ -415,6 +419,254 @@ def ccxt_like_probe():
     ex = CcxtBroker(testnet=True)                 # builds real binance testnet client
     assert ex.ex.id == "binance"
     assert getattr(ex.ex, "apiKey", "") in ("", None)
+
+
+# ===========================================================================
+# Race harness (bot_race): kit semantics — next-bar-open fills, 4 bps fee,
+# 2 bps slippage, harness-style final flatten, strict drawdown control.
+# ===========================================================================
+class _FixedPolicy:
+    """Deterministic test policy: 'buy' on decision #buy_at, 'sell' on
+    decision #sell_at (decisions happen once per bar, in bar order)."""
+
+    def __init__(self, buy_at: int, sell_at: int | None = None):
+        self.buy_at, self.sell_at = buy_at, sell_at
+        self.calls = 0
+
+    def decide(self, px, position_qty, bars_held, entry_price):
+        i = self.calls
+        self.calls += 1
+        if i == self.buy_at:
+            return "buy"
+        if self.sell_at is not None and i == self.sell_at:
+            return "sell"
+        return None
+
+
+def _mk_bars(closes):
+    """Flat-bodied bars: open = high = low = close."""
+    return [{"ts": 1_700_000_000_000 + i * 60_000, "o": c, "h": c, "l": c,
+             "c": c} for i, c in enumerate(closes)]
+
+
+SLIP_UP = 1 + 2.0 / 10_000.0      # buy fills 2 bps above the bar open
+SLIP_DN = 1 - 2.0 / 10_000.0      # sell fills 2 bps below
+FEE = 4.0 / 10_000.0              # 4 bps proportional fee on every fill
+
+
+def test_race_fixed_policy_hand_computed_roundtrip():
+    # 12 flat-bodied bars; buy decided on close #3 -> fills at bar 4 open
+    # (110); sell decided on close #9 -> fills at bar 10 open (170).
+    closes = [100.0, 100.0, 100.0, 100.0, 110.0, 120.0,
+              130.0, 140.0, 150.0, 160.0, 170.0, 180.0]
+    bars = _mk_bars(closes)
+    cfg = RaceConfig(capital=1000.0, warmup=2)
+    broker, res = run_race(bars, cfg, symbol="T",
+                           strategy_cls=lambda c: _FixedPolicy(3, 9))
+    assert len(broker.fills) == 2
+    fb, fs = broker.fills
+    assert (fb.side, fb.ts) == ("buy", bars[4]["ts"])
+    assert (fs.side, fs.ts) == ("sell", bars[10]["ts"])
+    # fills at the NEXT bar's open, slipped by the model
+    px_b, px_s = 110.0 * SLIP_UP, 170.0 * SLIP_DN
+    qty = int(950.0 / px_b * 1e8) / 1e8          # 95% of cash, floored to lots
+    assert fb.qty == qty and abs(fb.price - px_b) < 1e-12
+    assert abs(fs.qty - qty) < 1e-12 and abs(fs.price - px_s) < 1e-12
+    # fee = 4 bps of fill notional, charged on both legs (PaperBroker math)
+    assert abs(fb.fee - qty * px_b * FEE) < 1e-9
+    assert abs(fs.fee - qty * px_s * FEE) < 1e-9
+    # exact cash algebra
+    cash_after_buy = 1000.0 - qty * px_b * (1 + FEE)
+    final_cash = cash_after_buy + qty * px_s * (1 - FEE)
+    assert abs(broker.cash - final_cash) < 1e-9
+    assert abs(res.net_pnl - (final_cash - 1000.0)) < 1e-9
+    assert abs(res.final_cash - final_cash) < 1e-9
+    assert abs(res.fees - (fb.fee + fs.fee)) < 1e-12
+    # the position was sold into strength: profitable round trip, no extra
+    # harness flatten needed (ended flat), guardrails trivially met
+    assert res.trades == res.bot_trades == 2
+    assert res.net_pnl > 0 and res.guardrails_met and res.stop_outs == 0
+    # 2x-fee sensitivity recomputes a full second race: exactly one extra
+    # fee triple
+    assert res.fees_2x_extra > res.fees
+
+
+def test_race_fill_price_model_bps_directions():
+    closes = [100.0, 100.0, 100.0, 100.0, 100.0]
+    broker, res = run_race(_mk_bars(closes), RaceConfig(warmup=0),
+                           symbol="T", strategy_cls=lambda c: _FixedPolicy(0))
+    fb, fs = broker.fills
+    assert fs.price < fs.qty * 0 + 100.0 < fb.price     # slip directions
+    assert abs(fb.price - 100.0 * SLIP_UP) < 1e-12      # buy above open
+    assert abs(fs.price - 100.0 * SLIP_DN) < 1e-12      # sell below open
+
+
+def test_race_force_flatten_at_last_close():
+    # policy buys once and never sells: the harness-style close must sell
+    # everything at the LAST CLOSE (slipped), charging one more fee.
+    closes = [100.0, 110.0, 120.0, 130.0]
+    broker, res = run_race(_mk_bars(closes), RaceConfig(warmup=0),
+                           symbol="T", strategy_cls=lambda c: _FixedPolicy(0))
+    assert "T" not in broker.positions          # flat after the flatten
+    fb, fl = broker.fills
+    assert fb.side == "buy" and fl.side == "sell"
+    assert abs(fl.price - 130.0 * SLIP_DN) < 1e-12
+    assert abs(fl.fee - fl.qty * 130.0 * SLIP_DN * FEE) < 1e-9
+    assert res.bot_trades == 1 and res.trades == 2
+    assert res.guardrails_met                   # >=1 own trade, small mdd
+
+
+def test_race_drawdown_stop_caps_loss_and_cooldowns():
+    # run up to a peak, then bleed steadily: crossing 20% off peak must
+    # flatten at the next open, impose a cooldown, and keep max drawdown
+    # pinned near the stop (well inside the 25% kit guardrail).
+    closes = ([100.0] * 8 + [100.0 + 2.0 * i for i in range(1, 31)]
+              + [160.0 - 1.2 * i for i in range(1, 51)])
+    cfg = RaceConfig(capital=1000.0, warmup=0, drawdown_stop=0.20,
+                     cooldown_bars=200)          # effectively: one shot
+    class _SingleBuy(_FixedPolicy):
+        def decide(self, px, position_qty, bars_held, entry_price):
+            i = self.calls
+            self.calls += 1
+            return "buy" if i == 0 and position_qty == 0 else None
+    broker, res = run_race(_mk_bars(closes), cfg, symbol="T",
+                           strategy_cls=_SingleBuy)
+    assert res.stop_outs == 1
+    assert 0.18 <= res.max_drawdown <= 0.23     # close to the stop, < 25%
+    assert "T" not in broker.positions          # fully flattened
+    assert res.final_cash < max(res.equity_curve)   # loss locked at the stop
+    # after the stop-out no re-entry happened (cooldown covers the window)
+    sides = [f.side for f in broker.fills]
+    assert sides.count("buy") == 1 and sides[-1] == "sell"
+
+
+def test_race_default_strategy_enters_and_exits_trend():
+    # 30 flat bars then a +2/-1 sawtooth grind upward: the hybrid must ride
+    # the trend and keep drawdown tiny; end flat via trend break/profit.
+    closes = [100.0] * 30
+    px = 100.0
+    for i in range(60):
+        px += 2.0 if i % 2 == 0 else -1.0
+        closes.append(px)
+    broker, res = run_race(_mk_bars(closes), RaceConfig())
+    assert res.bot_trades >= 1
+    assert res.net_pnl > 0                      # uptrend captured
+    assert res.max_drawdown < 0.05              # conservative by design
+    assert res.guardrails_met
+    assert "CBBTC" not in broker.positions      # window ends flat
+
+
+def test_race_determinism_identical_runs():
+    rnd = random.Random(2026)
+    px = 100.0
+    closes = []
+    for _ in range(400):
+        px *= math.exp(rnd.gauss(0.0, 0.002))
+        closes.append(px)
+    bars = _mk_bars(closes)
+    b1, r1 = run_race(bars, RaceConfig(seed=7))
+    b2, r2 = run_race(bars, RaceConfig(seed=7))
+    key = lambda br: [(f.ts, f.side, f.qty, f.price, f.fee) for f in br.fills]
+    assert key(b1) == key(b2)
+    assert (r1.net_pnl, r1.final_cash, r1.max_drawdown, r1.sharpe_per_bar,
+            r1.trades, r1.stop_outs) == \
+           (r2.net_pnl, r2.final_cash, r2.max_drawdown, r2.sharpe_per_bar,
+            r2.trades, r2.stop_outs)
+    # and a mean-reverting range series stays within the guardrail
+    rnd2 = random.Random(99)
+    px = 100.0
+    closes2 = []
+    for _ in range(400):
+        px = 100.0 + (px - 100.0) * 0.9 + rnd2.gauss(0.0, 0.8)
+        closes2.append(px)
+    _, rr = run_race(_mk_bars(closes2), RaceConfig())
+    assert rr.max_drawdown <= 0.25 or rr.stop_outs >= 1
+
+
+def _mk_kit_batch(seq, close, t, held_units=0):
+    sc = lambda x, s: str(int(round(x * 10 ** s)))
+    acct_pos = ([{"symbol": "CBBTC", "qty": str(held_units),
+                  "cost_quote_units": sc(950.0, 6)}] if held_units else [])
+    return {"type": "batch", "seq": seq, "t": t,
+            "bars": [{"symbol": "CBBTC", "t": t,
+                      "o": sc(close, 8), "h": sc(close, 8),
+                      "l": sc(close, 8), "c": sc(close, 8), "v": None,
+                      "o_depth": [sc(1_382_155.0, 6)],
+                      "c_depth": [sc(1_382_155.0, 6)]}],
+            "fills": [],
+            "account": {"cash_quote_units": sc(1000.0, 6),
+                        "positions": acct_pos,
+                        "equity_quote_units": sc(1000.0, 6)}}
+
+
+_KIT_HELLO = {"type": "hello", "protocol": "agent-fun/bars-replay/v1",
+              "seed": "0",
+              "symbols": [{"symbol": "CBBTC",
+                           "mint": "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",
+                           "price_scale": 8, "qty_scale": 8}],
+              "capital": {"quote": "USDC", "quote_scale": 6,
+                          "quote_units": "1000000000"},
+              "bar_interval": "1m", "first_close_ms": 1_700_000_060_000,
+              "caps": {"max_open_positions": 1, "max_orders_per_bar": 16,
+                       "max_weight_bps": 10000, "shorts": False,
+                       "leverage": False},
+              "fees": {"fee_bps": 4, "slippage_bps": 2,
+                       "min_notional_quote_units": "1000000"},
+              "latency_bars": 1, "warmup_bars": 0}
+
+
+def test_race_session_protocol_hello_batch_done():
+    sess = RaceSession(RaceConfig(warmup=45))
+    assert sess.on_message(dict(_KIT_HELLO)) is None
+    assert sess.cfg.capital == 1000.0           # decoded from quote_units
+    # warmup batches: sawtooth grind up, no orders before bar 45
+    closes = [100.0] * 30
+    px = 100.0
+    for i in range(60):
+        px += 2.0 if i % 2 == 0 else -1.0
+        closes.append(px)
+    held = 0
+    first_buy_seq = None
+    for seq, c in enumerate(closes):
+        r = sess.on_message(_mk_kit_batch(seq, c,
+                                          1_700_000_000_000 + (seq + 1) * 60_000,
+                                          held_units=held))
+        assert r["type"] == "reply" and r["seq"] == seq      # echo the seq
+        for o in r["orders"]:
+            assert o["symbol"] == "CBBTC"
+            assert o["max_slippage_bps"] == 500
+            if o["side"] == "buy":
+                assert o["notional_quote_units"].isdigit()
+                assert int(o["notional_quote_units"]) >= 1_000_000
+                if first_buy_seq is None:
+                    first_buy_seq = seq
+                held = int(950.0 / (c * SLIP_UP) * 1e8)      # pretend filled
+            else:
+                assert o["qty"].isdigit() and int(o["qty"]) > 0
+                held = 0
+        assert len(r["orders"]) <= 1                # one position, one order
+    assert first_buy_seq is not None and first_buy_seq >= 45
+    done = {"type": "done", "seq": len(closes), "reason": "end_of_data",
+            "account": {"cash_quote_units": "1000000000", "positions": [],
+                        "equity_quote_units": "1000000000"}}
+    assert sess.on_message(done) is None
+    # bad protocol name is a protocol violation
+    bad = dict(_KIT_HELLO, protocol="other/v9")
+    try:
+        RaceSession().on_message(bad)
+        raise RuntimeError("expected ValueError")
+    except ValueError:
+        pass
+
+
+def test_race_session_min_notional_guard():
+    # dust capital: the session must never emit an order below 1 USDC units
+    sess = RaceSession(RaceConfig(warmup=0))
+    hello = dict(_KIT_HELLO, capital={"quote": "USDC", "quote_scale": 6,
+                                      "quote_units": "500"})  # 0.0005 USDC
+    sess.on_message(hello)
+    r = sess.on_message(_mk_kit_batch(0, 100.0, 1_700_000_060_000))
+    assert r["orders"] == []
 
 
 def run_all():

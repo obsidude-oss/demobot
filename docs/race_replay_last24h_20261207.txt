@@ -1,0 +1,21 @@
+
+=== Race replay: BTCUSDT  2026-12-06 04:37 UTC -> 2026-12-07 04:37 UTC  (1486 bars) ===
+starting capital      : 1,000.00 USDC
+net PnL               : -20.7263 USDC
+final cash            : 979.2737 USDC
+return                : -2.073%
+max drawdown          : 3.922%  (guardrail 25% -> OK)
+trades (own fills)    : 41  (+1 harness flatten)  (>=1 -> OK)
+fees paid             : 15.6807 USDC
+net PnL at 2x fees    : -51.8514 USDC
+Sharpe (per bar)      : -0.019
+drawdown stop-outs    : 0
+guardrails            : MET
+
+--- grading detail (make.fun race semantics) ---
+window bars           : 1440 (1m, BTCUSDT spot)
+fee model             : 4 bps fee + 2 bps slippage, next-bar-open fills
+buy & hold (window)   : +7.133%  (44,234.81 -> 47,390.00)
+alpha vs buy & hold   : -9.205 pp
+dev-gate proxy        : net PnL NOT above 0 after fees -> races: NO
+guardrail verdict     : PASS

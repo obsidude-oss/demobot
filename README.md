@@ -59,6 +59,45 @@ max drawdown (peak-to-trough on the equity curve), trade count, closed
 round-trips, win rate, and fee drag. Bundled demo strategy: EMA-fast/slow
 cross with a Wilder-RSI overbought entry guard.
 
+## Race-a-BTC-trading-bot bounty kit (make.fun)
+
+`demobot/bot_race.py` implements a configurable race harness for make.fun's
+recurring "Race a BTC trading bot live for 24 hours" bounties (paper cbBTC,
+1-minute bars, 1,000 USDC sim capital, graded on net PnL with a 25%
+max-drawdown / >=1-trade guardrail). Semantics mirror the kit's
+`agent-fun/bars-replay/v1` protocol: decisions on a bar's close, fills at the
+NEXT bar's open, 4 bps fee + 2 bps slippage per fill, force-flatten at the
+last close, long-only single position. Fully deterministic: no wall clock,
+no environment reads, no randomness — the same bars always produce the same
+orders (byte-identical action logs, required by the kit's double-run check).
+
+Default strategy: conservative momentum + mean-revert hybrid — momentum arm
+rides an EMA(15)>EMA(60) uptrend while price is above the slow EMA-240
+regime filter and RSI(14) is not overheated; mean-revert arm buys deeply
+stretched dips (z <= -2 vs SMA-90 with RSI <= 30) that are not in freefall.
+Exits on trend break, +1% take-profit, -0.8% stop, or staleness; hard
+drawdown control flattens at 20% off peak equity and imposes a 40-bar
+re-entry cooldown. Sizing leaves a 5% cash buffer for friction.
+
+```bash
+# grade any 24h window of REAL 1m bars (default: the last 24 hours)
+python3 scripts/race_replay.py --hours 24 --save docs/race_replay_last24h.txt
+
+# kit entrypoint: the sandbox runs `python3 -P -s main.py`
+# (main.py delegates to demobot.bot_race.serve, which speaks the protocol)
+```
+
+Kit IO recap (from the race kit's `protocol.schema.json`): harness sends
+`hello` (seed, symbol scales, capital, caps, fees, warmup) then one `batch`
+per minute (bars with o/h/l/c/v + o_depth/c_depth, your fills, account) and
+finally `done`; the bot answers every batch with exactly one `reply` echoing
+`seq` and carrying at most 16 orders — buys by integer `notional_quote_units`,
+sells by integer `qty` (both with `max_slippage_bps`). Submission protocol
+(owner does the registering): public repo at one commit, OSI license,
+`.makefun/owner.json` claim, transcripts bundle via the kit CLI
+(`node cli/makefun.mjs bundle`), local grade with `grade-local`, at most 20
+submissions with the last one before the deadline as the final entry.
+
 ## Testnet execution
 
 `demobot/ccxt_broker.py` provides `CcxtBroker`, a PaperBroker-compatible
