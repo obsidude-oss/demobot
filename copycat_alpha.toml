@@ -1,0 +1,49 @@
+# copycat_alpha.toml — edge-seeking entry selection + exit discipline
+# for the CopyCat paper trader (layer on top of CopyRuleEngine).
+#
+# Loaded by demobot/copycat_alpha.py::load_config(). Defaults below are the
+# compiled-in values; edit here, restart the daemon to take effect.
+# Rationale for every knob: docs/copycat_alpha_design.md
+
+[alpha]
+enabled = true            # false => engine behaves exactly like the old
+                          # naive follower (plain CopyRuleEngine)
+
+[selection]
+top_k = 5                 # only the K highest-scoring filter-passing
+                          # candidates are copied per cycle (scarcity =>
+                          # selectivity); 0 = unlimited (legacy behavior)
+
+# Score = Σ weight_i * component_i, each component normalized to 0..1.
+# Weights are renormalized defensively if they do not sum to 1.
+weight_consistency = 0.35 # leader consistency: share of the leader's priced
+                          # book with positive openReturnPercent (computed
+                          # client-side; Centaur exposes no native win-rate)
+weight_conviction = 0.20  # this position's openPrice vs the leader's mean
+                          # openPrice (size proxy; payload has no quantities)
+weight_recency = 0.15     # linear decay to 0 at recency_window_hours
+weight_confluence = 0.20  # membership breadth in leaders-book confluence[]
+weight_volatility = 0.10  # sanity of |currentPrice/openPrice - 1|
+
+recency_window_hours = 168.0   # one week: older openings score lower
+conviction_cap = 2.0           # openPrice/leader-mean ratio clipped here
+vol_spread_ceiling = 0.50      # spreads up to +50% score 1.0, beyond that
+                               # score decays linearly (late-entry guard)
+
+[exits]
+# Evaluated every cycle from Centaur currentPrice, ONLY when
+# priceStatus == "available" (stale quotes HOLD, never trigger).
+stop_loss_pct = 3.0        # hard stop, -3% from OUR fill price
+take_profit_pct = 6.0      # take-profit at +6% (beats trailing at that level)
+trail_arm_pct = 3.0        # trailing stop arms once position is +3%
+trail_pct = 2.5            # ...then trails 2.5% under the high-water mark
+time_stop_hours = 72.0     # flat PnL after 72h -> recycle capital
+flat_band_pct = 0.5        # |unrealized %| <= this counts as "flat"
+
+[risk]
+# Portfolio heat = gross open notional / equity. copycat_alpha only GATES
+# new entries; EVICTING over-heat positions is the optimizer layer's job.
+# If the optimizer publishes its cap (importable module attribute such as
+# demobot.risk.PORTFOLIO_HEAT_CAP), ITS value wins and this default is
+# ignored; see resolve_heat_cap().
+portfolio_heat_cap = 0.35

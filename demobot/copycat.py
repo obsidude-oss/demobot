@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from demobot.notifier import Notifier
 from demobot.paper import PaperBroker
+from demobot.resilience import load_state_file, save_state_file
 
 
 @dataclass
@@ -31,6 +32,13 @@ class CopyRules:
     min_notional_usd: float = 5.0       # skip dust copies
     dedup_ttl_sec: float = 7 * 24 * 3600
     max_copies_per_cycle: int = 3       # spread risk across polls
+    # confluence bonus: when a leader position belongs to a same-direction
+    # group holding >= confluence_min_holders leaders (leaders-book
+    # data.confluence[]), entry gate relaxes to confluence_relaxed_win_rate
+    # and the alert is tagged [CONFLUENCE xN]
+    confluence_enabled: bool = True
+    confluence_min_holders: int = 2
+    confluence_relaxed_win_rate: float = 0.45
 
 
 @dataclass
@@ -63,6 +71,94 @@ class CopyAction:
         return line
 
 
+@dataclass
+class CloseEvent:
+    """One leader 'close' event extracted from /feed rows[].events[].
+
+    Shape (live probe 2026-12-07): events[] carry
+    {id, type:'close', price, priceStatus, direction, positionId, traderId,
+     assetId, asset:{id,name,symbol}}."""
+    event_id: int | str | None
+    position_id: int | None
+    trader_id: int | None
+    asset_id: int | None
+    asset_symbol: str | None = None      # from feed payload (authoritative)
+    direction: str = ""
+    price: float | None = None
+    price_status: str | None = None
+    time_of_event: str | None = None
+
+    def paper_symbol(self) -> str:
+        """Paper symbol implied by the feed row's asset.symbol."""
+        sym = (self.asset_symbol or "").strip().upper()
+        return f"{sym}-PAPER" if sym else ""
+
+
+def extract_close_events(feed_payload: dict) -> list[CloseEvent]:
+    """Pure extractor for /feed payloads -> close events (offline-testable).
+
+    Defensive: malformed rows/events are skipped silently, matching the
+    normalization style of normalize_leaders_book().
+    """
+    data = feed_payload.get("data") if isinstance(feed_payload, dict) else None
+    if not isinstance(data, dict):
+        return []
+    out: list[CloseEvent] = []
+    for row in data.get("results") or []:
+        if not isinstance(row, dict):
+            continue
+        for ev in row.get("events") or []:
+            if not isinstance(ev, dict) or ev.get("type") != "close":
+                continue
+            asset = ev.get("asset") if isinstance(ev.get("asset"),
+                                                  dict) else {}
+            price = _num_local(ev.get("price"))
+            if ev.get("id") is None or not price or price <= 0:
+                continue
+            out.append(CloseEvent(
+                event_id=ev.get("id"),
+                position_id=_num_local(ev.get("positionId"), int),
+                trader_id=_num_local(ev.get("traderId"), int),
+                asset_id=_num_local(ev.get("assetId"), int),
+                asset_symbol=asset.get("symbol"),
+                direction=(ev.get("direction") or "").strip().lower(),
+                price=price,
+                price_status=ev.get("priceStatus"),
+                time_of_event=ev.get("timeOfEvent")))
+    return out
+
+
+def _num_local(v, cast=float):
+    try:
+        if v is None or v == "":
+            return None
+        return cast(v)
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass
+class CloseAction:
+    """A paper exit mirrored from a leader close event."""
+    ts: float
+    event_id: int | str | None
+    trader_id: int | None
+    asset: str
+    qty: float
+    close_price: float
+    entry_price: float
+    realized_pnl: float
+    fee: float
+    equity_after: float
+
+    def telegram_line(self) -> str:
+        return (f"[COPYCAT-CLOSE] trader={self.trader_id} "
+                f"asset={self.asset} SELL qty={self.qty:g} "
+                f"@ {self.close_price:g} (copied entry {self.entry_price:g}) "
+                f"realized_pnl={self.realized_pnl:+.2f} "
+                f"equity={self.equity_after:.2f} feed_event={self.event_id}")
+
+
 class CopySignalStore:
     """Persisted (trader,asset,side)->first_seen_ts dedup registry."""
 
@@ -73,22 +169,24 @@ class CopySignalStore:
         self._load()
 
     def _load(self) -> None:
-        if not os.path.exists(self.path):
-            return
-        try:
-            with open(self.path) as f:
-                raw = json.load(f)
-        except (OSError, ValueError):
-            return
-        now = time.time()
-        for k, ts in (raw.get("seen") or {}).items():
-            try:
-                t = float(ts)
-            except (TypeError, ValueError):
-                continue
-            key = tuple(int(x) if x.isdigit() else x for x in k.split("|"))
-            if now - t <= self.ttl_sec:            # drop expired on load
-                self.seen[key] = t
+        def apply(d):
+            seen: dict[tuple, float] = {}
+            now = time.time()
+            for k, ts in (d.get("seen") or {}).items():
+                try:
+                    t = float(ts)
+                except (TypeError, ValueError):
+                    continue
+                key = tuple(int(x) if x.isdigit() else x
+                            for x in k.split("|"))
+                if now - t <= self.ttl_sec:        # drop expired on load
+                    seen[key] = t
+            self.seen = seen
+            return self
+
+        got = load_state_file(self.path, loader=apply)
+        if got is None:
+            self.seen = {}          # fresh registry, daemon keeps running
 
     def seen_recently(self, key: tuple, now: float | None = None) -> bool:
         ts = self.seen.get(tuple(key))
@@ -110,16 +208,20 @@ class CopySignalStore:
             del self.seen[k]
         return len(stale)
 
+    def event_seen(self, event_id, now: float | None = None) -> bool:
+        """Dedup namespace for consumed feed event ids (shared TTL)."""
+        return self.seen_recently(("close-event", str(event_id)), now=now)
+
+    def mark_event(self, event_id, ts: float | None = None) -> None:
+        self.mark(("close-event", str(event_id)), ts=ts)
+
     def save(self) -> None:
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        tmp = self.path + ".tmp"
         payload = {"ttl_sec": self.ttl_sec, "version": 1,
                    "saved_at": time.time(),
                    "seen": {"|".join(map(str, k)): ts
                             for k, ts in self.seen.items()}}
-        with open(tmp, "w") as f:
-            json.dump(payload, f, indent=1)
-        os.replace(tmp, self.path)
+        # atomic + one-generation .bak behind the primary
+        save_state_file(payload, self.path)
 
 
 class CopyRuleEngine:
@@ -135,19 +237,52 @@ class CopyRuleEngine:
         self.rules = rules or CopyRules()
         self.store = store
 
+    # --------------------------- confluence ----------------------------------
+    @staticmethod
+    def parse_confluence(raw_book: dict | None) -> dict:
+        """leaders-book payload -> {(asset_id, direction): traderCount}.
+
+        data.confluence[] rows look like (live probe 2026-12-07):
+        {assetId, direction, traderCount, positionCount, ...}.  Malformed
+        rows are skipped; aggregates key by (assetId, direction) — exactly
+        the dimensions a copy decision cares about.
+        """
+        data = raw_book.get("data") if isinstance(raw_book, dict) else None
+        if not isinstance(data, dict):
+            return {}
+        idx: dict[tuple, int] = {}
+        rows = data.get("confluence")
+        for row in (rows if isinstance(rows, list) else []):
+            if not isinstance(row, dict):
+                continue
+            aid = _num_local(row.get("assetId"), int)
+            n = _num_local(row.get("traderCount"), int)
+            direction = (row.get("direction") or "").strip().lower()
+            if aid is None or not direction or not n or n <= 0:
+                continue
+            idx[(aid, direction)] = max(idx.get((aid, direction), 0), n)
+        return idx
+
     # ------------------------------ gates ----------------------------------
     def passes_filters(self, pos, equity: float,
-                       now: float | None = None) -> tuple[bool, str]:
+                       now: float | None = None,
+                       confluence_n: int = 0) -> tuple[bool, str]:
         r = self.rules
         if r.longs_only and pos.side != "long":
             return False, f"rejected: {pos.side or 'unknown'} side (longs_only)"
         if pos.return_pct is None:
             return False, "rejected: unpriced leader position"
+        confluent = (r.confluence_enabled and
+                     confluence_n >= r.confluence_min_holders)
+        threshold = (r.confluence_relaxed_win_rate if confluent
+                     else r.min_win_rate)
         if r.require_win_rate and pos.win_rate is None:
             return False, "rejected: no win-rate stat derivable"
-        if pos.win_rate is not None and pos.win_rate < r.min_win_rate:
+        if pos.win_rate is not None and pos.win_rate < threshold:
             return False, (f"rejected: leader win-rate "
-                           f"{pos.win_rate:.2f} < {r.min_win_rate}")
+                           f"{pos.win_rate:.2f} < {threshold:.2f}"
+                           + (f" (confluence x{confluence_n} relaxed)"
+                              if confluent else ""))
         if not pos.tradable():
             return False, "rejected: no live current price"
         notional = equity * r.max_position_pct / 100.0
@@ -166,33 +301,106 @@ class CopyRuleEngine:
         notional = equity * pct / 100.0
         return int(notional / price * 1e6) / 1e6
 
+    # -------------------------- exit copying ----------------------------------
+    def process_exits(self, events: list, broker: PaperBroker,
+                      notifier: Notifier | None = None,
+                      symbol_by_asset: dict | None = None,
+                      now: float | None = None) -> list:
+        """Mirror leader 'close' feed events onto our open paper copies.
+
+        Matching paper symbol resolution order:
+          1. feed event asset.symbol -> '<SYM>-PAPER'
+          2. symbol_by_asset map (assetId -> enriched paper symbol) from the
+             current leaders-book snapshot (covers books not yet enriched)
+        A matching LONG copy closes at the leader's close price (sell-to-flat,
+        P&L lands in broker.realized_pnl); SHORT copies cover by buying back.
+        Consumed event ids are marked in the dedup store regardless of match
+        outcome so each /feed event is acted on exactly once.
+        """
+        now = now if now is not None else time.time()
+        out = []
+        for ev in events:
+            if self.store and self.store.event_seen(ev.event_id, now=now):
+                continue
+            sym = ev.paper_symbol() or \
+                (symbol_by_asset or {}).get(ev.asset_id, "")
+            pos = broker.positions.get(sym) if sym else None
+            if pos is not None and pos.qty != 0:
+                closing_long = pos.qty > 0 and ev.direction in ("long", "")
+                covering_short = pos.qty < 0 and ev.direction == "short"
+                if closing_long or covering_short:
+                    qty = abs(pos.qty)
+                    entry = pos.entry_price
+                    realized_before = broker.realized_pnl
+                    side = "sell" if closing_long else "buy"
+                    try:
+                        fill = broker.order(sym, side, qty, float(ev.price),
+                                            ts=now)
+                    except Exception as exc:        # paper venue hiccup
+                        print(f"[COPYCAT-CLOSE] SKIP {sym} order error: {exc}")
+                        if self.store:
+                            self.store.mark_event(ev.event_id, ts=now)
+                        continue
+                    pnl = broker.realized_pnl - realized_before
+                    ca = CloseAction(
+                        ts=now, event_id=ev.event_id, trader_id=ev.trader_id,
+                        asset=sym, qty=qty, close_price=float(ev.price),
+                        entry_price=entry, realized_pnl=pnl,
+                        fee=fill.fee,
+                        equity_after=broker.equity(
+                            {s: p.entry_price for s, p in
+                             broker.positions.items()}))
+                    out.append(ca)
+                    if notifier:
+                        notifier.send(ca.telegram_line())
+            if self.store:
+                self.store.mark_event(ev.event_id, ts=now)
+        return out
+
     # ---------------------------- pipeline -----------------------------------
     def process(self, positions: list, broker: PaperBroker,
                 notifier: Notifier | None = None,
-                now: float | None = None) -> list[CopyAction]:
+                now: float | None = None,
+                confluence_idx: dict | None = None) -> list[CopyAction]:
         """Filter+size+order+alert. Marks processed keys in the store even
-        on broker rejection so one broken symbol can't spam every cycle."""
+        on broker rejection so one broken symbol can't spam every cycle.
+
+        confluence_idx: {(asset_id, direction): traderCount} from
+        CopyRuleEngine.parse_confluence() — members of >=2-holder
+        same-direction groups may enter at the relaxed win-rate gate and
+        their alerts are tagged [CONFLUENCE xN].
+        """
         now = now if now is not None else time.time()
         r = self.rules
         marks = {p.symbol(): p.current_price for p in positions
                  if p.tradable()}
         equity = broker.equity(marks)
         actions: list[CopyAction] = []
-        candidates = [p for p in positions
-                      if self.passes_filters(p, equity, now=now)[0]]
-        for pos in sorted(candidates, key=lambda p: (p.trader_rank or 9999,
-                                                     p.asset_id or 0)):
+
+        def conf_n(p) -> int:
+            if not confluence_idx:
+                return 0
+            return int(confluence_idx.get((p.asset_id, p.side), 0))
+
+        candidates = [(p, conf_n(p)) for p in positions
+                      if self.passes_filters(p, equity, now=now,
+                                             confluence_n=conf_n(p))[0]]
+        for pos, cn in sorted(candidates,
+                              key=lambda pc: (pc[0].trader_rank or 9999,
+                                              pc[0].asset_id or 0)):
             if len(actions) >= r.max_copies_per_cycle:
                 break
             price = float(pos.current_price)
             qty = self.size_qty(equity, r.max_position_pct, price)
-            note = ""
             ok = qty > 0
+            note = ""
+            if cn >= r.confluence_min_holders:
+                note = f"[CONFLUENCE x{cn}] "
             if ok:
                 try:
                     fill = broker.order(pos.symbol(), "buy", qty, price,
                                         ts=now)
-                    note = (f"fill fee {fill.fee:.4f}")
+                    note += f"fill fee {fill.fee:.4f}"
                 except Exception as exc:            # paper venue hiccup
                     ok, note, qty = False, f"order error: {exc}", 0.0
             if self.store:
@@ -204,12 +412,12 @@ class CopyRuleEngine:
                     ref_entry=pos.entry_price, ref_return_pct=pos.return_pct,
                     equity_after=broker.equity({**marks,
                                                 pos.symbol(): price}),
-                    note=note)
+                    note=note.strip())
                 actions.append(action)
                 if notifier:
                     notifier.send(action.telegram_line())
             else:
                 note_txt = (f"[COPYCAT] SKIP trader={pos.trader_id} "
-                            f"asset={pos.symbol()} order={note}")
+                            f"asset={pos.symbol()} order={note.strip()}")
                 print(note_txt)
         return actions

@@ -24,7 +24,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from demobot.centaur_client import CentaurClient
-from demobot.copycat import CopyRuleEngine, CopyRules
+from demobot.copycat import (CopyRuleEngine, CopyRules,
+                             extract_close_events)
 from demobot import copycat_alpha
 from demobot.notifier import Notifier
 from demobot.paper import PaperBroker
@@ -33,6 +34,7 @@ REPO = Path(__file__).resolve().parent
 STATE_DIR = REPO / "state"
 BROKER_PATH = STATE_DIR / "copycat_broker.json"
 STORE_PATH = STATE_DIR / "copy_state.json"
+FEED_LIMIT = 50          # /feed rows scanned per cycle for close events
 
 _running = {"flag": True}
 
@@ -65,12 +67,27 @@ def run_cycle(client: CentaurClient, engine: CopyRuleEngine,
         print("[poll] WARN Centaur health check degraded; continuing with "
               f"leaders-book fetch ({len(positions)} positions)")
 
+    # ---- exit copying: consume /feed close events for our paper copies ----
+    closed = []
+    if broker.positions:
+        try:
+            close_syms = {p.asset_id: p.symbol() for p in positions
+                          if p.asset_id is not None and p.asset_symbol}
+            closes = engine.process_exits(
+                extract_close_events(client.feed(limit=FEED_LIMIT)),
+                broker, notifier=notifier, symbol_by_asset=close_syms)
+            closed = [c.telegram_line() for c in closes]
+        except RuntimeError as exc:
+            print(f"[poll] WARN feed close-consume failed: {exc}")
+
     raw_book = copycat_alpha.raw_book_of(client)   # confluence + exit marks
     observer = getattr(engine, "observe_book", None)
     if raw_book is not None and callable(observer):
         observer(raw_book, positions)
 
-    actions = engine.process(positions, broker, notifier=notifier)
+    actions = engine.process(positions, broker, notifier=notifier,
+                             confluence_idx=engine.parse_confluence(
+                                 client.last_raw_book()))
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     broker.save(str(BROKER_PATH))
     engine.store.purge_expired()
@@ -137,11 +154,41 @@ def main(argv: list[str] | None = None) -> int:
           f"dedup_ttl={args.dedup_ttl_hours}h | "
           f"telegram={'LIVE' if not notifier.dry_run else 'DRY-RUN (console)'}")
     cycle = 0
+    breaker = CircuitBreaker()
     while _running["flag"]:
+        # circuit breaker: 5 consecutive cycle failures -> 10min silent
+        # pause; one-time alert on the trip, half-open probe afterwards
+        waited = 0.0
+        while not breaker.can_run() and _running["flag"]:
+            if waited == 0.0:
+                print(f"[copycat] circuit OPEN; cooling down "
+                      f"{breaker.cooldown_sec:.0f}s (no polling)")
+            time.sleep(min(5.0, breaker.cooldown_sec - waited))
+            waited += 5.0
+            if waited >= breaker.cooldown_sec:
+                break
+        if not breaker.can_run():
+            break
         try:
             run_cycle(client, engine, broker, notifier, verbose=args.verbose)
+            breaker.record_success()
         except (RuntimeError, OSError) as exc:
-            print(f"[poll] ERROR: {exc}")
+            tripped = breaker.record_failure()
+            print(f"[poll] ERROR: {exc} "
+                  f"(streak {breaker.consecutive_failures}"
+                  f"/{breaker.threshold})")
+            if tripped:
+                print(f"[copycat] ALERT circuit OPEN: pausing polls for "
+                      f"{breaker.cooldown_sec:.0f}s after "
+                      f"{breaker.threshold} consecutive failures")
+                try:
+                    notifier.send(f"[CopyCat TG]\n[ALERT] circuit OPEN: "
+                                  f"{breaker.threshold} consecutive poll "
+                                  f"failures; paused "
+                                  f"{breaker.cooldown_sec / 60:.0f}min. Last: "
+                                  f"{exc}")
+                except Exception:
+                    pass                    # alert channel is best-effort
         cycle += 1
         if args.once or (args.cycle_limit and cycle >= args.cycle_limit):
             break

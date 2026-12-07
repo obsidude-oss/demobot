@@ -348,6 +348,10 @@ class CentaurClient:
             self._book_etag = etag
         return j
 
+    def last_raw_book(self) -> dict | None:
+        """Most recent raw leaders-book payload (for confluence parsing)."""
+        return getattr(self, "_last_book_raw", None)
+
     def feed(self, asset_ids: list[int] | None = None,
              limit: int = 50) -> dict:
         """Raw JSON dict of /feed, optionally filtered by asset ids."""

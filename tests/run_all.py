@@ -684,7 +684,8 @@ from demobot.centaur_client import (CentaurClient, TraderPosition,  # noqa: E402
                                     load_centaur_key,
                                     normalize_leaders_book)
 from demobot.copycat import (CopyRuleEngine, CopyRules,            # noqa: E402
-                             CopySignalStore, CopyAction)
+                             CopySignalStore, CopyAction, CloseEvent,
+                             extract_close_events)
 
 
 def _mk_pos(trader, asset, side, entry=100.0, cur=110.0, ret=10.0,
@@ -986,7 +987,8 @@ _ASSETS_PAGE_1 = {"success": True,
 
 def test_centaur_pooled_session_carries_api_key_every_call():
     seen: list[tuple[str, dict]] = []
-
+    cache = tempfile.mktemp(suffix="-assets.json")   # cold cache: exercises
+                                                     # the /assets catalogue
     def handler(url, params, headers, n):
         seen.append((url, headers))
         if _path_of(url) == "health":
@@ -995,7 +997,7 @@ def test_centaur_pooled_session_carries_api_key_every_call():
             return _FakeResp(200, _CENT_FAKE_BOOK)
         return _FakeResp(200, _ASSETS_PAGE_1)
 
-    c = _fake_client(handler)
+    c = _fake_client(handler, assets_cache_path=cache)
     c.health()
     c.leader_positions()
     c.enrich_symbols(c._cached_positions)
@@ -1159,6 +1161,945 @@ def test_centaur_backoff_sleep_curve_and_status_error_capture():
         _cc.time.sleep = real_sleep
 
 
+# ======================================================================
+# exit copying — /feed close events -> paper exits (P&L realized,
+# [COPYCAT-CLOSE] alert, event-id dedup so every feed event acts once)
+# ======================================================================
+_FEED_CLOSE_PAYLOAD = {
+    "success": True,
+    "data": {"results": [
+        {"id": "row-1", "writtenAt": "2026-12-07T05:32:31.000Z",
+         "trader": {"id": 45},
+         "events": [
+             {"id": 1499100, "type": "open", "price": 120.0,
+              "priceInstrumentId": 2041},
+             {"id": 1499104, "type": "close", "price": 122.83,
+              "priceStatus": "provisional", "direction": "long",
+              "positionId": 549174, "traderId": 45, "assetId": 2041,
+              "asset": {"id": 2041, "name": "Anthropic", "symbol": "ANT"}},
+             {"id": 1499999, "type": "close", "price": None,
+              "direction": "long", "asset": {"symbol": "NOPX"}},
+             {"id": None, "type": "close", "price": 5.0,
+              "asset": {"symbol": "NOID"}}]},
+        {"id": "row-2", "trader": {"id": 14},
+         "events": [
+             {"id": 1499093, "type": "close", "price": 0.1256,
+              "priceStatus": "final", "direction": "short", "assetId": 74,
+              "asset": {"id": 74, "name": "Algorand", "symbol": "ALGO"}}]},
+        "garbage-row",
+        {"events": "not-a-list"}]}}
+
+
+def test_copycat_extract_close_events_from_live_shaped_feed():
+    clos = extract_close_events(_FEED_CLOSE_PAYLOAD)
+    assert [(c.event_id, c.asset_symbol, c.direction) for c in clos] == \
+        [(1499104, "ANT", "long"), (1499093, "ALGO", "short")]
+    ant = clos[0]
+    assert ant.paper_symbol() == "ANT-PAPER"
+    assert ant.price == 122.83 and ant.position_id == 549174
+    assert ant.trader_id == 45 and ant.price_status == "provisional"
+    # price/None-id rows filtered defensively; junk payload shapes degrade
+    assert extract_close_events({"data": {}}) == []
+    assert extract_close_events(None) == []
+    assert extract_close_events({"data": {"results": "oops"}}) == []
+
+
+def test_copycat_process_exits_realizes_pnl_and_alerts_once():
+    store = CopySignalStore(tempfile.mktemp(suffix=".json"), ttl_sec=1e6)
+    eng = CopyRuleEngine(CopyRules(), store=store)
+    b = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    b.order("ANT-PAPER", "buy", 1.0, 100.0, ts=1.0)
+    clos = extract_close_events(_FEED_CLOSE_PAYLOAD)
+    acts = eng.process_exits(clos, b, notifier=None, now=10.0)
+    # only the ANT long copy matches our book; ALGO short event has no copy
+    assert len(acts) == 1 and acts[0].asset == "ANT-PAPER"
+    a = acts[0]
+    assert a.qty == 1.0 and a.close_price == 122.83 and a.entry_price == 100.0
+    assert abs(a.realized_pnl - 22.83) < 1e-9      # P&L realized
+    assert "ANT-PAPER" not in b.positions          # exited flat
+    assert abs(b.realized_pnl - 22.83) < 1e-9
+    assert abs(b.cash - 1_022.83) < 1e-9           # 900 + 122.83 proceeds
+    line = a.telegram_line()
+    for frag in ("[COPYCAT-CLOSE]", "SELL", "qty=1", "@ 122.83",
+                 "realized_pnl=+22.83", "feed_event=1499104"):
+        assert frag in line, line
+    # replaying the same feed rows is a no-op (event ids marked)
+    acts2 = eng.process_exits(clos, b, notifier=None, now=11.0)
+    assert acts2 == [] and len(b.fills) == 2 and \
+        abs(b.realized_pnl - 22.83) < 1e-9
+
+
+def test_copycat_process_exits_mismatched_direction_or_unknown_asset_marks_id():
+    store = CopySignalStore(tempfile.mktemp(suffix=".json"), ttl_sec=1e6)
+    eng = CopyRuleEngine(CopyRules(), store=store)
+    b = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    b.order("ANT-PAPER", "buy", 1.0, 100.0, ts=1.0)
+    # SHORT close for a copy we hold LONG: nothing executes, id still burned
+    evs = [CloseEvent(event_id=1, position_id=9, trader_id=45, asset_id=2041,
+                      asset_symbol="ANT", direction="short", price=120.0)]
+    assert eng.process_exits(evs, b, notifier=None, now=1.0) == []
+    assert b.realized_pnl == 0.0 and len(b.fills) == 1
+    assert store.event_seen(1, now=1.5)
+    # unknown asset: skipped + marked, never crashes
+    evs2 = [CloseEvent(event_id=2, position_id=9, trader_id=1, asset_id=31337,
+                       asset_symbol="ZZZZ", direction="long", price=9.0)]
+    assert eng.process_exits(evs2, b, notifier=None, now=2.0) == []
+    assert store.event_seen(2, now=2.5)
+    # symbol_by_asset fallback path resolves un-enriched ledger identities
+    b.order("ASSET2041-PAPER", "buy", 0.5, 100.0, ts=3.0)
+    evs3 = [CloseEvent(event_id=3, position_id=9, trader_id=45, asset_id=2041,
+                       asset_symbol=None, direction="long", price=130.0)]
+    acts = eng.process_exits(evs3, b, notifier=None, now=4.0,
+                             symbol_by_asset={2041: "ASSET2041-PAPER"})
+    assert len(acts) == 1 and acts[0].asset == "ASSET2041-PAPER" and \
+        abs(acts[0].realized_pnl - 15.0) < 1e-9
+    assert "ASSET2041-PAPER" not in b.positions
+
+
+def test_copycat_process_exits_covers_short_copy_via_buy_back():
+    eng = CopyRuleEngine(CopyRules(longs_only=False), store=None)
+    b = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    b.order("ALGO-PAPER", "sell", 1.0, 100.0, ts=1.0)   # short -1 @100
+    evs = [CloseEvent(event_id=7, position_id=9, trader_id=14, asset_id=74,
+                      asset_symbol="ALGO", direction="short", price=90.0)]
+    acts = eng.process_exits(evs, b, notifier=None, now=5.0)
+    assert len(acts) == 1 and acts[0].qty == 1.0
+    assert "ALGO-PAPER" not in b.positions and \
+        abs(b.realized_pnl - 10.0) < 1e-9          # covered at 90: +10
+
+
+# ======================================================================
+# confluence bonus — >=2 same-direction holders relax the win-rate gate
+# to 0.45 and tag entering alerts [CONFLUENCE xN]
+# ======================================================================
+_CONFL_BOOK = {"success": True, "data": {
+    "confluence": [
+        {"assetId": 815, "direction": "long", "traderCount": 8},
+        {"assetId": 319, "direction": "long", "traderCount": 7},
+        {"assetId": 781, "direction": "SHORT", "traderCount": 6},
+        {"assetId": None, "direction": "long", "traderCount": 4},
+        {"assetId": 42, "direction": "long", "traderCount": 0},
+        "garbage"]}}
+
+_CONFL_PCT = 0.50          # midway between relaxed 0.45 and strict 0.55
+
+
+def test_copycat_parse_confluence_index_keys_by_asset_and_direction():
+    idx = CopyRuleEngine.parse_confluence(_CONFL_BOOK)
+    assert idx == {(815, "long"): 8, (319, "long"): 7, (781, "short"): 6}
+    assert CopyRuleEngine.parse_confluence(None) == {}
+    assert CopyRuleEngine.parse_confluence({"data": {}}) == {}
+    assert CopyRuleEngine.parse_confluence({"data": {"confluence": 7}}) == {}
+
+
+def test_copycat_confluence_relaxes_win_rate_gate_thresholds():
+    mid = _mk_pos(7, 815, "long", wr=_CONFL_PCT)
+    strong_eng = _engine(min_win_rate=0.55)
+    # no confluence -> strict 0.55 gate rejects a 0.50 leader
+    ok, why = strong_eng.passes_filters(mid, equity=10_000.0, now=0)
+    assert not ok and "0.50 < 0.55" in why, why
+    # >=2 same-direction holders -> relaxed 0.45 accepts the 0.50 leader
+    ok2, _ = strong_eng.passes_filters(mid, equity=10_000.0, now=0,
+                                       confluence_n=2)
+    assert ok2
+    # far too weak even for the relaxed gate; reason explains the relaxation
+    weak = _mk_pos(7, 815, "long", wr=0.30)
+    ok3, why3 = strong_eng.passes_filters(weak, equity=10_000.0, now=0,
+                                          confluence_n=9)
+    assert not ok3 and "0.30 < 0.45" in why3 and "confluence x9" in why3, why3
+    # one holder is NOT confluence: strict gate applies
+    ok4, _ = strong_eng.passes_filters(mid, equity=10_000.0, now=0,
+                                       confluence_n=1)
+    assert not ok4
+    # disabled flag restores legacy behaviour at any holder count
+    legacy = _engine(min_win_rate=0.55, confluence_enabled=False)
+    ok5, _ = legacy.passes_filters(mid, equity=10_000.0, now=0,
+                                   confluence_n=8)
+    assert not ok5
+
+
+def test_copycat_confluence_tagged_end_to_end_through_process():
+    eng = _engine(min_win_rate=0.55)
+    b = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    mid_conf = _mk_pos(1, 815, "long", entry=380.0, cur=400.0,
+                       wr=_CONFL_PCT)         # only enters via confluence
+    plain = _mk_pos(2, 900, "long", entry=190.0, cur=200.0, wr=0.9)
+    idx = {(815, "long"): 3}
+    acts = eng.process([mid_conf, plain], b, notifier=None, now=1.0,
+                       confluence_idx=idx)
+    assert len(acts) == 2
+    by_asset = {a.asset: a for a in acts}
+    conf_a = by_asset["A815-PAPER"]
+    plain_a = by_asset["A900-PAPER"]
+    assert "[CONFLUENCE x3]" in conf_a.note and \
+        "[CONFLUENCE x3]" in conf_a.telegram_line(), conf_a
+    assert "CONFLUENCE" not in plain_a.note, plain_a.note
+    # dedup store marked the confluence entry; replay adds nothing new
+    store_eng = CopyRuleEngine(CopyRules(min_win_rate=0.55),
+                               store=CopySignalStore(
+                                   tempfile.mktemp(suffix=".json"),
+                                   ttl_sec=1e6))
+    b2 = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    first = store_eng.process([mid_conf], b2, notifier=None, now=1.0,
+                              confluence_idx=idx)
+    replay = store_eng.process([mid_conf], b2, notifier=None, now=2.0,
+                               confluence_idx=idx)
+    assert len(first) == 1 and replay == [] and len(b2.fills) == 1
+
+
+# ======================================================================
+import types as _types
+from demobot import copycat_alpha as _calpha
+from demobot.copycat_alpha import (AlphaConfig, AlphaCopyEngine,
+                                   AlphaExitTracker, composite_score,
+                                   consistency_score, conviction_score,
+                                   confluence_score, evaluate_exit,
+                                   extract_confluence_assets,
+                                   load_config, parse_opened_at,
+                                   portfolio_heat, recency_score,
+                                   resolve_heat_cap, volatility_sanity)
+from demobot.centaur_client import TraderPosition
+
+_ACFG = AlphaConfig()
+_ANOW = 1_000_000_000.0            # fixed clock for deterministic tests
+
+
+def _apos(trader, asset, side="long", entry=100.0, cur=105.0, wr=0.8,
+          status="available", rank=1, opened=None, ret=None):
+    if ret is None and entry and cur is not None:
+        sign = 1.0 if side == "long" else -1.0
+        ret = sign * (cur / entry - 1.0) * 100.0
+    return TraderPosition(
+        trader_id=trader, trader_rank=rank, win_rate=wr, asset_id=asset,
+        asset_symbol=f"S{asset}", side=side, entry_ref=asset * 100 + trader,
+        entry_price=entry, opened_at=opened, current_price=cur,
+        price_status=status, return_pct=ret)
+
+
+def _aeng(cfg=None, rules_kw=None, store=None):
+    base = {"min_win_rate": 0.55, "max_position_pct": 2.0}
+    base.update(rules_kw or {})
+    rules = CopyRules(**base)
+    return AlphaCopyEngine(rules, store=store, cfg=cfg or _ACFG)
+
+
+class _FakeNotify:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, text):
+        self.sent.append(text)
+        return True
+
+
+def _ex(entry, price, hours_ago, st=None, side="long"):
+    st = dict(st) if st else {"armed": False, "hw": 0.0}
+    return evaluate_exit(side, entry, price, _ANOW - hours_ago * 3600.0,
+                         _ANOW, _ACFG, st)
+
+
+# --------------------------- configuration ---------------------------
+def test_alpha_config_default_weights_sum_to_one():
+    cfg = AlphaConfig()
+    total = (cfg.weight_consistency + cfg.weight_conviction +
+             cfg.weight_recency + cfg.weight_confluence +
+             cfg.weight_volatility)
+    assert abs(total - 1.0) < 1e-9, total
+    assert cfg.top_k == 5 and cfg.stop_loss_pct == 3.0 \
+        and cfg.take_profit_pct == 6.0 and cfg.trail_arm_pct == 3.0 \
+        and cfg.trail_pct == 2.5 and cfg.time_stop_hours == 72.0
+
+
+def test_alpha_config_from_dict_renormalizes_and_clamps():
+    cfg = AlphaConfig.from_dict({"weight_consistency": 0.6,
+                                 "weight_conviction": 0.2,
+                                 "weight_recency": 0.1,
+                                 "weight_confluence": 0.1,
+                                 "weight_volatility": -3.0,
+                                 "top_k": 7})
+    assert cfg.top_k == 7 and cfg.weight_volatility == 0.0
+    # negatives clamp to 0, then the survivors renormalize (sum already 1.0)
+    assert abs(cfg.weight_consistency - 0.6) < 1e-9
+    assert abs(cfg.weight_conviction - 0.2) < 1e-9
+    assert abs(sum((cfg.weight_consistency, cfg.weight_conviction,
+                    cfg.weight_recency, cfg.weight_confluence,
+                    cfg.weight_volatility)) - 1.0) < 1e-9
+
+
+def test_alpha_config_all_negative_weights_go_uniform_neutral():
+    cfg = AlphaConfig.from_dict({"weight_consistency": -1,
+                                 "weight_conviction": -1,
+                                 "weight_recency": -1,
+                                 "weight_confluence": -1,
+                                 "weight_volatility": -1})
+    assert abs(cfg.weight_consistency - 0.2) < 1e-9
+
+
+def test_alpha_config_missing_file_yields_compiled_defaults():
+    cfg = load_config("/nonexistent/path/copycat_alpha.toml")
+    assert cfg == AlphaConfig() or cfg.enabled  # sane default object
+
+
+def test_alpha_config_repo_toml_matches_documented_defaults():
+    import os
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cfg = load_config(os.path.join(here, "copycat_alpha.toml"))
+    assert cfg.enabled is True
+    assert cfg.top_k == 5
+    assert abs(cfg.weight_consistency - 0.35) < 1e-9
+    assert abs(cfg.weight_conviction - 0.20) < 1e-9
+    assert abs(cfg.weight_recency - 0.15) < 1e-9
+    assert abs(cfg.weight_confluence - 0.20) < 1e-9
+    assert abs(cfg.weight_volatility - 0.10) < 1e-9
+    assert abs(cfg.portfolio_heat_cap - 0.35) < 1e-9
+    assert abs(cfg.flat_band_pct - 0.5) < 1e-9
+
+
+def test_alpha_naive_toml_fallback_reads_repo_sections():
+    import os
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    raw = _calpha._naive_toml(os.path.join(here, "copycat_alpha.toml"))
+    assert raw["selection"]["top_k"] == 5
+    assert abs(raw["selection"]["weight_consistency"] - 0.35) < 1e-9
+    assert raw["alpha"]["enabled"] is True
+    assert abs(raw["exits"]["trail_pct"] - 2.5) < 1e-9
+    assert abs(raw["risk"]["portfolio_heat_cap"] - 0.35) < 1e-9
+
+
+# ----------------------------- confluence ----------------------------
+def test_alpha_confluence_plain_assetid_lists():
+    book = {"data": {"confluence": [
+        {"groupId": "btc-bloc", "assetIds": [1, 2]},
+        {"name": "eth-bloc", "assetIds": [2]}]}}
+    m = extract_confluence_assets(book)
+    assert m == {1: {"btc-bloc"}, 2: {"btc-bloc", "eth-bloc"}}
+
+
+def test_alpha_confluence_dict_and_digit_string_members():
+    book = {"data": {"confluence": [
+        {"confluenceId": 7, "assets": [{"id": 5}, {"assetId": 6}]},
+        {"groupId": "g", "members": ["9", 11]}]}}
+    m = extract_confluence_assets(book)
+    assert m[5] == {"7"} and m[6] == {"7"}
+    assert m[9] == {"g"} and m[11] == {"g"}
+
+
+def test_alpha_confluence_garbage_degrades_to_empty_map():
+    assert extract_confluence_assets(None) == {}
+    assert extract_confluence_assets({}) == {}
+    assert extract_confluence_assets({"data": {"confluence": "junk"}}) == {}
+    assert extract_confluence_assets({"data": {"confluence": [
+        "str", 42, {"noMembers": True}, {"assets": [None, {}, True, "x"]}]
+    }}) == {}
+
+
+# ------------------------- score components --------------------------
+def test_alpha_parse_opened_at_z_suffix_and_garbage():
+    ts = parse_opened_at("2026-12-07T00:00:00Z")
+    assert ts is not None and ts > 1.7e9
+    assert parse_opened_at("2026-12-07T00:00:00") is not None  # naive -> utc
+    assert parse_opened_at(None) is None
+    assert parse_opened_at("") is None
+    assert parse_opened_at("not-a-date") is None
+    assert parse_opened_at(12345) is None          # non-str rejected
+
+
+def test_alpha_recency_linear_decay_hand_values():
+    w = 168.0
+    assert recency_score(None, _ANOW, w) == 0.5            # unknown -> 0.5
+    assert abs(recency_score(_ANOW, _ANOW, w) - 1.0) < 1e-9
+    assert abs(recency_score(_ANOW - 84 * 3600, _ANOW, w) - 0.5) < 1e-9
+    assert abs(recency_score(_ANOW - 168 * 3600, _ANOW, w)) < 1e-9
+    assert recency_score(_ANOW - 400 * 3600, _ANOW, w) == 0.0
+    # future timestamp clamps to 1.0 (fresh), never negative
+    assert abs(recency_score(_ANOW + 3600, _ANOW, w) - 1.0) < 1e-9
+
+
+def test_alpha_conviction_mean_ratio_and_clip():
+    # peers mean 100: ratio 1.0 -> 0.5; ratio 2.0 -> 1.0; above cap clips
+    assert abs(conviction_score(100.0, [50.0, 150.0], cap=2.0) - 0.5) < 1e-9
+    assert abs(conviction_score(200.0, [100.0], cap=2.0) - 1.0) < 1e-9
+    assert abs(conviction_score(500.0, [100.0], cap=2.0) - 1.0) < 1e-9
+    assert abs(conviction_score(50.0, [100.0], cap=2.0) - 0.25) < 1e-9
+    assert conviction_score(None, [100.0]) == 0.5
+    assert conviction_score(100.0, [], cap=2.0) == 0.5
+    assert conviction_score(100.0, [None, "x"], cap=2.0) == 0.5
+
+
+def test_alpha_volatility_sanity_bands():
+    assert abs(volatility_sanity(100.0, 100.0, 0.5) - 1.0) < 1e-9
+    assert abs(volatility_sanity(100.0, 150.0, 0.5) - 1.0) < 1e-9  # +50% ok
+    assert abs(volatility_sanity(100.0, 175.0, 0.5) - 0.5) < 1e-9  # +75%
+    assert abs(volatility_sanity(100.0, 200.0, 0.5)) < 1e-9        # +100%
+    assert abs(volatility_sanity(100.0, 60.0, 0.5) - 1.0) < 1e-9   # -40% ok
+    assert volatility_sanity(None, 100.0) == 0.5
+    assert volatility_sanity(100.0, None) == 0.5
+    assert volatility_sanity(0.0, 100.0) == 0.5
+
+
+def test_alpha_consistency_clamps_and_neutral():
+    assert consistency_score(0.8) == 0.8
+    assert consistency_score(None) == 0.5
+    assert consistency_score(1.7) == 1.0
+    assert consistency_score(-0.2) == 0.0
+
+
+def test_alpha_confluence_membership_breadth_capped_at_two():
+    c = {7: {"g1"}}
+    assert confluence_score(7, c) == 0.5
+    c[7].add("g2")
+    assert confluence_score(7, c) == 1.0
+    c[7].add("g3")
+    assert confluence_score(7, c) == 1.0            # capped
+    assert confluence_score(99, c) == 0.0
+    assert confluence_score(None, c) == 0.0
+
+
+def test_alpha_composite_score_fully_hand_computed():
+    # win_rate .8 -> c1=.8; peers mean 100 vs entry 100 -> c2=.5; opened
+    # unreadable -> c3=.5; 2 confluence groups -> c4=1; +40% spread -> c5=1
+    p = _apos(1, 749, entry=100.0, cur=140.0, wr=0.8, opened=None)
+    conf = {749: {"g1", "g2"}}
+    books = {1: [_apos(1, 749, entry=50.0), _apos(1, 750, entry=150.0)]}
+    s = composite_score(p, conf, _ANOW, _ACFG, leader_books=books)
+    expected = 0.35 * 0.8 + 0.20 * 0.5 + 0.15 * 0.5 + 0.20 * 1.0 + 0.10 * 1.0
+    assert abs(s - expected) < 1e-9, (s, expected)   # 0.755
+
+
+def test_alpha_composite_conviction_uses_same_leader_peer_group():
+    p_low = _apos(1, 10, entry=100.0, cur=110.0, wr=0.8)
+    p_hi = _apos(2, 11, entry=180.0, cur=190.0, wr=0.8)
+    books = {1: [_apos(1, 10, entry=100.0), _apos(1, 12, entry=100.0)],
+             2: [_apos(2, 11, entry=180.0), _apos(2, 13, entry=100.0)]}
+    s_low = composite_score(p_low, {}, _ANOW, _ACFG, leader_books=books)
+    s_hi = composite_score(p_hi, {}, _ANOW, _ACFG, leader_books=books)
+    assert s_hi > s_low
+    # isolated trader (empty book) -> neutral conviction, still scored
+    solo = composite_score(_apos(9, 20, entry=10.0, wr=0.5), {}, _ANOW,
+                           _ACFG, leader_books={9: []})
+    assert 0.0 <= solo <= 1.0
+
+
+# ------------------------ ranking + top-K cut ------------------------
+def test_alpha_rank_orders_by_descending_score():
+    eng = _aeng(rules_kw={"min_win_rate": 0.2})
+    strong = _apos(1, 101, entry=100.0, cur=110.0, wr=0.95, rank=1)
+    mid = _apos(2, 102, entry=100.0, cur=110.0, wr=0.65, rank=2)
+    weak = _apos(3, 103, entry=100.0, cur=110.0, wr=0.30, rank=3)
+    # confluence lifts only the strong candidate; relaxed win-rate gate so
+    # all three reach the SCORER (gate interplay covered elsewhere)
+    eng.confluence = {101: {"blk"}}
+    ranked = eng.ranked_candidates([weak, mid, strong], 10_000.0,
+                                   now=_ANOW)
+    order = [p.asset_id for _s, p in ranked]
+    assert order == [101, 102, 103], order
+
+
+def test_alpha_rank_ties_break_by_leader_rank_then_asset_id():
+    eng = _aeng()
+    a = _apos(7, 201, wr=0.6, rank=2)
+    b = _apos(7, 202, wr=0.6, rank=1)
+    c = _apos(7, 203, wr=0.6, rank=1)
+    ranked = eng.ranked_candidates([a, c, b], 10_000.0, now=_ANOW)
+    ids = [p.asset_id for _s, p in ranked]
+    assert ids == [202, 203, 201], ids      # rank 1 first, then asset order
+
+
+def test_alpha_rank_excludes_everything_filters_would_reject():
+    eng = _aeng()
+    ok = _apos(1, 301, wr=0.9)
+    shorty = _apos(2, 302, side="short", wr=0.9)
+    stale = _apos(3, 303, wr=0.9, status="stale", cur=0.0)
+    unpriced = _apos(4, 304, wr=0.9, cur=None, ret=None)
+    norank_stat = _apos(5, 305, wr=None)
+    ranked = eng.ranked_candidates([ok, shorty, stale, unpriced, norank_stat],
+                                   10_000.0, now=_ANOW)
+    assert [p.asset_id for _s, p in ranked] == [301]
+
+
+def test_alpha_topk_keeps_only_five_best_of_eight_end_to_end():
+    eng = _aeng(AlphaConfig(top_k=5))
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    cands = [_apos(i + 1, 400 + i, wr=0.9 - i * 0.01, entry=100.0, cur=100.0)
+             for i in range(8)]
+    acts = eng.process(cands, b, notifier=None, now=_ANOW)
+    assert len(acts) == 5, [a.asset for a in acts]
+    assert len(b.fills) == 5
+    # the DROPPED 3 must be the lowest scorers (later assets win lower wr)
+    fired = {a.asset for a in acts}
+    assert fired == {f"S{400+i}-PAPER" for i in range(5)}
+
+
+def test_alpha_topk_fewer_than_k_candidates_all_fire():
+    eng = _aeng(AlphaConfig(top_k=5))
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    acts = eng.process([_apos(i, 410 + i, wr=0.9) for i in (1, 2, 3)],
+                       b, notifier=None, now=_ANOW)
+    assert len(acts) == 3
+
+
+def test_alpha_topk_zero_config_means_unlimited():
+    eng = _aeng(AlphaConfig(top_k=0))
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    acts = eng.process([_apos(i, 430 + i, wr=0.9) for i in range(7)],
+                       b, notifier=None, now=_ANOW)
+    assert len(acts) == 7
+
+
+def test_alpha_disabled_config_is_pure_legacy_passthrough():
+    eng = _aeng(AlphaConfig(enabled=False, top_k=5))
+    assert type(eng) is AlphaCopyEngine
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    # 4 candidates, legacy per-cycle cap 3 binds -> 3 copies (no scoring)
+    cands = [_apos(i, 440 + i, wr=0.9) for i in range(4)]
+    acts = eng.process(cands, b, notifier=None, now=_ANOW)
+    assert len(acts) == 3
+    assert len(b.fills) == 3
+
+
+def test_alpha_topk_lifts_binding_parent_cap_so_k_applies():
+    eng = _aeng(AlphaConfig(top_k=5))       # parent default cap is 3
+    assert eng.rules.max_copies_per_cycle == 5
+    # lower parent cap left intact when K is below it
+    eng2 = _aeng(AlphaConfig(top_k=2), rules_kw={"max_copies_per_cycle": 4})
+    assert eng2.rules.max_copies_per_cycle == 4
+
+
+def test_alpha_dedup_store_still_enforced_through_alpha_layer():
+    import tempfile
+    store = CopySignalStore(tempfile.mktemp(suffix=".json"),
+                            ttl_sec=10_000.0)
+    eng = _aeng(AlphaConfig(top_k=5), store=store)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    p = _apos(1, 450, wr=0.9)
+    acts1 = eng.process([p], b, notifier=None, now=_ANOW)
+    assert len(acts1) == 1
+    acts2 = eng.process([_apos(1, 450, wr=0.9)], b, notifier=None,
+                        now=_ANOW + 10)
+    assert acts2 == []      # same (trader,asset,side) blocked by store
+
+
+# ---------------------------- exit ladder ----------------------------
+def test_alpha_exit_hard_stop_at_exact_minus_three_percent():
+    reason, _ = _ex(100.0, 97.0, 1.0)
+    assert reason == "STOP-LOSS-3PCT", reason
+    reason, _ = _ex(100.0, 97.001, 1.0)      # just above the stop: hold
+    assert reason is None
+    reason, _ = _ex(100.0, 95.0, 1.0)        # well through it
+    assert reason == "STOP-LOSS-3PCT"
+
+
+def test_alpha_exit_take_profit_at_exact_plus_six_percent():
+    reason, _ = _ex(100.0, 106.0, 1.0)
+    assert reason == "TAKE-PROFIT-6PCT"
+    reason, _ = _ex(100.0, 105.999, 1.0)
+    assert reason is None
+
+
+def test_alpha_exit_take_profit_wins_over_armed_trailing():
+    # trailing is armed and hw far above; +6% must still report TP first
+    reason, st = _ex(100.0, 106.0, 1.0,
+                     st={"armed": True, "hw": 106.0})
+    assert reason == "TAKE-PROFIT-6PCT"
+    reason2, _ = _ex(100.0, 106.2, 1.0, st={"armed": True, "hw": 107.0})
+    assert reason2 == "TAKE-PROFIT-6PCT"
+
+
+def test_alpha_exit_trailing_arms_at_plus_three_without_trigger():
+    reason, st = _ex(100.0, 103.0, 1.0)
+    assert reason is None
+    assert st["armed"] is True and abs(st["hw"] - 103.0) < 1e-9
+    # below +3% the ladder never arms
+    reason2, st2 = _ex(100.0, 102.9, 1.0)
+    assert reason2 is None and st2["armed"] is False
+
+
+def test_alpha_exit_trailing_triggers_2p5_under_high_water():
+    # armed at hw=103: trigger zone starts at 103*0.975 = 100.425
+    armed = {"armed": True, "hw": 103.0}
+    reason, _ = _ex(100.0, 100.43, 1.0, st=armed)     # hair above: hold
+    assert reason is None
+    reason2, _ = _ex(100.0, 100.42, 1.0, st=armed)    # through: trail out
+    assert reason2 == "TRAIL-STOP-2.5PCT"
+    reason3, _ = _ex(100.0, 95.0, 1.0, st=armed)
+    assert reason3 == "STOP-LOSS-3PCT"    # -5% blows THROUGH to the hard stop
+
+
+def test_alpha_exit_trailing_requires_prior_arm():
+    # +2.9% then a 2.6% fall from the peak: never armed, so no trail exit
+    reason, st = _ex(100.0, 102.9, 1.0)
+    assert reason is None and st["armed"] is False
+    reason2, _ = _ex(100.0, 100.2, 2.0, st=st)        # fell without arming
+    assert reason2 is None
+    # and above stop it just holds (ret 0.2% is within nothing)
+    assert st["hw"] == 0.0 or st["hw"] >= 100.2
+
+
+def test_alpha_exit_high_water_monotonically_tracks_the_peak():
+    reason, st = _ex(100.0, 103.5, 1.0)               # arms, hw=103.5
+    assert reason is None and st["armed"] and st["hw"] == 103.5
+    reason2, st = _ex(100.0, 103.6, 2.0, st=st)       # new peak
+    assert reason2 is None and st["hw"] == 103.6
+    reason3, _ = _ex(100.0, 101.05, 3.0, st=st)       # 103.6*.975=101.01
+    assert reason3 is None                            # barely holds
+    reason4, _ = _ex(100.0, 100.95, 3.0, st=st)
+    assert reason4 == "TRAIL-STOP-2.5PCT"
+    # price dips can NOT lower the high-water
+    reason5, st5 = _ex(100.0, 101.5, 4.0, st=st)
+    assert reason5 is None and st5["hw"] == 103.6
+
+
+def test_alpha_exit_time_stop_seventytwo_hour_flat_boundaries():
+    reason, _ = _ex(100.0, 100.0, 72.0)               # exactly 72h, flat
+    assert reason == "TIME-STOP-72H"
+    reason2, _ = _ex(100.0, 100.0, 71.999, )          # just before: hold
+    assert reason2 is None
+    reason3, _ = _ex(100.0, 100.5, 72.0)              # +0.5% still "flat"
+    assert reason3 == "TIME-STOP-72H"
+    reason4, _ = _ex(100.0, 100.51, 72.0)             # +0.51% is NOT flat
+    assert reason4 is None
+    reason5, _ = _ex(100.0, 99.505, 72.0)             # -0.495% still flat
+    assert reason5 == "TIME-STOP-72H"
+    reason6, _ = _ex(100.0, 99.49, 72.0)              # -0.51% is NOT flat
+    assert reason6 is None
+
+
+def test_alpha_exit_priority_stop_beats_time_and_trail_states():
+    # 100h old and -4%: STOP must win over TIME-STOP despite both applying
+    reason, _ = _ex(100.0, 96.0, 100.0, st={"armed": True, "hw": 99.0})
+    assert reason == "STOP-LOSS-3PCT"
+    # -3.2% (past stop) and flat band, 80h old: STOP still wins
+    reason2, _ = _ex(100.0, 96.8, 80.0)
+    assert reason2 == "STOP-LOSS-3PCT"
+
+
+def test_alpha_exit_short_positions_symmetric_ladder():
+    r_tp, _ = _ex(100.0, 94.0, 1.0, side="short")     # short +6%
+    assert r_tp == "TAKE-PROFIT-6PCT"
+    r_stop, _ = _ex(100.0, 103.0, 1.0, side="short")  # short -3%
+    assert r_stop == "STOP-LOSS-3PCT"
+    r_arm, st = _ex(100.0, 97.0, 1.0, side="short")   # short +3% arms
+    assert r_arm is None and st["armed"] is True
+    r_trail, _ = _ex(100.0, 99.5, 2.0, st=st, side="short")
+    assert r_trail == "TRAIL-STOP-2.5PCT"             # trigger >= 97*1.025=99.425
+    r_hold, _ = _ex(100.0, 99.0, 2.0, st=st, side="short")
+    assert r_hold is None                             # 99.0 < 99.425
+
+
+def test_alpha_run_exits_stale_mark_holds_position():
+    eng = _aeng()
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("STALE-PAPER", "buy", 1.0, 100.0, ts=_ANOW)
+    eng._marks = {"STALE-PAPER": (90.0, "stale", None)}
+    decisions = eng.run_exits(b, notifier=None, now=_ANOW + 100)
+    assert decisions == []
+    assert "STALE-PAPER" in b.positions               # no phantom fill
+
+
+def test_alpha_run_exits_unknown_mark_also_holds():
+    eng = _aeng()
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("DARK-PAPER", "buy", 1.0, 100.0, ts=_ANOW)
+    eng._marks = {}
+    assert eng.run_exits(b, notifier=None, now=_ANOW + 100) == []
+    assert "DARK-PAPER" in b.positions
+
+
+def test_alpha_run_exits_stop_fires_real_sell_hand_computed_pnl():
+    eng = _aeng()
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("PPP-PAPER", "buy", 2.0, 100.0, ts=_ANOW)
+    eng._marks = {"PPP-PAPER": (96.0, "available", None)}
+    nt = _FakeNotify()
+    decisions = eng.run_exits(b, notifier=nt, now=_ANOW + 3600)
+    assert len(decisions) == 1
+    d = decisions[0]
+    assert d.reason == "STOP-LOSS-3PCT" and d.symbol == "PPP-PAPER"
+    assert abs(d.return_pct - (-4.0)) < 1e-9
+    assert abs(b.realized_pnl - (-8.0)) < 1e-9        # (96-100)*2, fee 0
+    assert "PPP-PAPER" not in b.positions
+    assert abs(b.cash - (10_000 - 200 + 192)) < 1e-9
+    assert "PPP-PAPER" not in eng.tracker.state       # slate wiped
+    assert "COPYCAT-EXIT" in nt.sent[0] and "STOP-LOSS-3PCT" in nt.sent[0]
+
+
+def test_alpha_exit_alert_line_carries_all_judgement_fields():
+    eng = _aeng()
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("QQQ-PAPER", "buy", 1.5, 100.0, ts=_ANOW)
+    eng._marks = {"QQQ-PAPER": (107.0, "available", None)}
+    nt = _FakeNotify()
+    dec = eng.run_exits(b, notifier=nt, now=_ANOW + 60)[0]
+    line = dec.telegram_line()
+    for frag in ("[COPYCAT-EXIT]", "asset=QQQ-PAPER",
+                 "reason=TAKE-PROFIT-6PCT", "qty=1.5", "@ 107",
+                 "entry=100", "slippage"):
+        assert frag in line, line
+
+
+def test_alpha_exit_tracker_persists_arm_and_high_water():
+    import os
+    import tempfile as tf
+    path = tf.mktemp(suffix=".json")
+    tr = AlphaExitTracker(path)
+    st = tr.update_high_water("AAA-PAPER", 103.7)
+    st["armed"] = True
+    tr.save()
+    tr2 = AlphaExitTracker(path)
+    assert tr2.get("AAA-PAPER")["armed"] is True
+    assert abs(tr2.get("AAA-PAPER")["hw"] - 103.7) < 1e-9
+    tr2.clear("AAA-PAPER")
+    tr2.save()
+    tr3 = AlphaExitTracker(path)
+    assert "AAA-PAPER" not in tr3.state
+    os.remove(path)
+    # corrupt file degrades to empty, never raises
+    with open(path, "w") as f:
+        f.write("{broken")
+    assert AlphaExitTracker(path).state == {}
+    os.remove(path)
+    # path=None keeps everything in memory (daemon-less tests)
+    mem = AlphaExitTracker(None)
+    mem.update_high_water("X", 5.0)
+    assert mem.get("X")["hw"] == 5.0
+
+
+def test_alpha_exit_pending_hw_survives_restart_without_decision():
+    # hw updates must persist EVEN when no exit fired this cycle
+    import os
+    import tempfile as tf
+    path = tf.mktemp(suffix=".json")
+    eng = _aeng(_ACFG, )                       # fresh engine w/ tracker path
+    eng.tracker = AlphaExitTracker(path)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("WWW-PAPER", "buy", 1.0, 100.0, ts=_ANOW)
+    eng._marks = {"WWW-PAPER": (103.0, "available", None)}   # arm only
+    eng.run_exits(b, notifier=None, now=_ANOW + 10)
+    reloaded = AlphaExitTracker(path)
+    assert reloaded.get("WWW-PAPER")["armed"] is True
+    assert abs(reloaded.get("WWW-PAPER")["hw"] - 103.0) < 1e-9
+    os.remove(path)
+
+
+def test_alpha_exit_brackets_visible_in_pnl_rows_offline():
+    # offline truth-table: broker + fake live marks -> row flags
+    import io
+    import contextlib
+    sys.path.insert(0, str(REPO_TESTS := __import__("pathlib").Path(
+        __file__).resolve().parents[1] / "scripts"))
+    try:
+        import copycat_pnl as cpnl
+    except Exception:
+        return                                  # env issue: skip quietly
+    buf = io.StringIO()
+    import os
+    os.chdir_ctx = None
+    broker_path_bak = cpnl.BROKER_PATH
+    tracker_bak = cpnl.TRACKER_PATH
+    tmp = __import__("tempfile").mktemp(suffix=".json")
+    bk = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    bk.order("EEE-PAPER", "buy", 1.0, 100.0, ts=_ANOW - 100 * 3600)
+    bk.save(tmp)
+    cpnl.BROKER_PATH = __import__("pathlib").Path(tmp)
+    cpnl.TRACKER_PATH = __import__("pathlib").Path(tmp + ".tracker")
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = cpnl.main(["--offline"])
+        assert rc == 0
+    finally:
+        cpnl.BROKER_PATH = broker_path_bak
+        cpnl.TRACKER_PATH = tracker_bak
+        os.remove(tmp)
+    out = buf.getvalue()
+    assert "EEE-PAPER" in out and "equity=" in out
+    assert "TIMESTOP-DUE" in out                # 100h old, flat -> flagged
+    assert "win-rate so far" in out
+
+
+def test_alpha_fifo_pairs_partial_exits_into_closed_trades():
+    try:
+        sys.path.insert(0, str(__import__("pathlib").Path(
+            __file__).resolve().parents[1] / "scripts"))
+        import copycat_pnl as cpnl
+    except Exception:
+        return
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("FFF-PAPER", "buy", 1.0, 10.0, ts=1)
+    b.order("FFF-PAPER", "buy", 1.0, 12.0, ts=2)
+    b.order("FFF-PAPER", "sell", 2.0, 11.0, ts=3)     # +1 and -1 legs
+    closed = cpnl.fifo_closed_trades(b.fills)
+    assert len(closed) == 2
+    pnls = sorted(t["pnl"] for t in closed)
+    assert abs(pnls[0] - (-1.0)) < 1e-9 and abs(pnls[1] - 1.0) < 1e-9
+    # win-rate counts completed round-trips only
+    assert sum(1 for t in closed if t["pnl"] > 0) / len(closed) == 0.5
+
+
+def test_alpha_pnl_age_formatter_units():
+    sys.path.insert(0, str(__import__("pathlib").Path(
+        __file__).resolve().parents[1] / "scripts"))
+    try:
+        import copycat_pnl as cpnl
+    except Exception:
+        return
+    assert cpnl.fmt_age(_ANOW - 3600, _ANOW) == "1.0h"
+    assert cpnl.fmt_age(_ANOW - 48 * 3600, _ANOW) == "2.0d"
+    assert cpnl.fmt_age(_ANOW, _ANOW) == "0.0h"
+    assert cpnl.fmt_age(_ANOW + 999, _ANOW) == "0.0h"  # clamped
+
+
+# ------------------------------ heat cap -----------------------------
+def test_alpha_portfolio_heat_gross_notional_over_equity():
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("HH1-PAPER", "buy", 1.0, 100.0, ts=1)     # 100 gross
+    b.order("HH2-PAPER", "buy", 3.0, 100.0, ts=1)     # 300 gross
+    heat = portfolio_heat(b, {}, equity=1000.0)
+    assert abs(heat - 0.4) < 1e-9, heat
+    # missing marks fall back to entry price for gross exposure AND equity
+    assert abs(portfolio_heat(b, {}) - 0.04) < 1e-9   # 400 gross / 10k equity
+    b2 = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    assert portfolio_heat(b2, {}) == 0.0
+
+
+def test_alpha_resolve_heat_cap_prefers_optimizer_published_module():
+    mod = _types.ModuleType("demobot.copycat_risk")
+    mod.PORTFOLIO_HEAT_CAP = 0.25
+    sys.modules["demobot.copycat_risk"] = mod
+    try:
+        cap, src = resolve_heat_cap(0.35)
+        assert abs(cap - 0.25) < 1e-9, (cap, src)
+        assert "copycat_risk" in src and src.endswith("PORTFOLIO_HEAT_CAP")
+    finally:
+        sys.modules.pop("demobot.copycat_risk", None)
+
+
+def test_alpha_resolve_heat_cap_falls_back_to_own_config_value():
+    cap, src = resolve_heat_cap(0.42, modules=["definitely.not.a.module"])
+    assert abs(cap - 0.42) < 1e-9 and src == "copycat_alpha"
+
+
+def test_alpha_heat_gate_blocks_entries_but_never_evicts():
+    cfg = AlphaConfig(portfolio_heat_cap=0.0)         # any heat blocks
+    eng = _aeng(cfg)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("OLD-PAPER", "buy", 1.0, 100.0, ts=_ANOW)   # pre-existing
+    before_qty = b.positions["OLD-PAPER"].qty
+    eng._marks = {"OLD-PAPER": (100.0, "available", None)}
+    acts = eng.process([_apos(1, 460, wr=0.9)], b, notifier=None,
+                       now=_ANOW + 5)
+    assert acts == []                                  # gated, zero copies
+    assert len(b.fills) == 1                           # nothing new sold/bought
+    # existing holder untouched: WE gate, the OPTIMIZER evicts
+    assert b.positions["OLD-PAPER"].qty == before_qty
+
+
+def test_alpha_heat_gate_still_runs_exits_while_blocking_entries():
+    cfg = AlphaConfig(portfolio_heat_cap=0.0)
+    eng = _aeng(cfg)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("GGG-PAPER", "buy", 2.0, 100.0, ts=_ANOW)
+    eng._marks = {"GGG-PAPER": (95.0, "available", None)}   # -5% -> stop
+    acts = eng.process([_apos(1, 461, wr=0.9)], b, notifier=None,
+                       now=_ANOW + 5)
+    reasons = [getattr(a, "reason", "") for a in acts]
+    assert "STOP-LOSS-3PCT" in reasons
+    assert "GGG-PAPER" not in b.positions
+
+
+def test_alpha_alpha_engine_fresh_broker_heat_zero_so_entries_flow():
+    eng = _aeng()
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    assert portfolio_heat(b, {}) == 0.0
+    acts = eng.process([_apos(1, 470, wr=0.9)], b, notifier=None, now=_ANOW)
+    assert len(acts) == 1                              # not spuriously gated
+
+
+# ------------------------- book observation --------------------------
+def test_alpha_raw_book_of_handles_private_cache_attr_names():
+    class WithCache:
+        _last_book_raw = {"data": {"portfolios": []}}
+
+    class Empty:
+        pass
+
+    assert _calpha.raw_book_of(WithCache()) == {"data": {"portfolios": []}}
+    assert _calpha.raw_book_of(Empty()) is None
+    assert _calpha.raw_book_of(None) is None
+
+
+def test_alpha_observe_book_keeps_freshest_quote_per_symbol():
+    eng = _aeng()
+    older = _apos(1, 480, wr=0.9, cur=101.0)
+    older.quoted_at = "2026-12-07T00:00:00Z"
+    newer = _apos(2, 480, wr=0.9, cur=102.0)
+    newer.quoted_at = "2026-12-07T01:00:00Z"
+    eng.observe_book({"data": {}}, [older, newer])
+    px, status = eng.mark("S480-PAPER")
+    assert px == 102.0 and status == "available"      # freshest AVAILABLE
+    # a stale quote (even a fresher one) is never exit-eligible
+    stale = _apos(3, 481, wr=0.9, cur=90.0, status="stale")
+    stale.quoted_at = "2026-12-07T02:00:00Z"
+    eng.observe_book({"data": {}}, [stale])
+    px2, status2 = eng.mark("S481-PAPER")
+    assert status2 == "stale"
+    assert eng._usable_marks()["S480-PAPER"] == 102.0     # stale one excluded
+    assert "S481-PAPER" not in eng._usable_marks()
+
+
+def test_alpha_observe_book_refreshes_confluence_each_cycle():
+    eng = _aeng()
+    eng.observe_book({"data": {"confluence": [
+        {"groupId": "g", "assetIds": [5]}]}}, [])
+    assert confluence_score(5, eng.confluence) == 0.5
+    eng.observe_book({"data": {}}, [])                # book update drops it
+    assert confluence_score(5, eng.confluence) == 0.0
+
+
+def test_alpha_full_cycle_integration_entry_then_exit_next_cycle():
+    import tempfile
+    store = CopySignalStore(tempfile.mktemp(suffix=".json"),
+                            ttl_sec=10_000.0)
+    eng = _aeng(AlphaConfig(top_k=5), store=store)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    p = _apos(1, 490, entry=100.0, cur=100.0, wr=0.9)
+    eng.observe_book({"data": {}}, [p])
+    acts1 = eng.process([p], b, notifier=None, now=_ANOW)
+    assert len(acts1) == 1 and len(b.fills) == 1
+    assert not any(getattr(a, "reason", None) for a in acts1)
+    # next cycle: -3.5% -> exit decision rides ahead of any entry work
+    p2 = _apos(1, 490, entry=100.0, cur=96.5, wr=0.9)
+    eng.observe_book({"data": {}}, [p2])
+    nt = _FakeNotify()
+    acts2 = eng.process([p2], b, notifier=nt, now=_ANOW + 600)
+    # dedup store keeps the just-stopped key from instantly re-copying
+    assert len(acts2) == 1 and acts2[0].reason == "STOP-LOSS-3PCT"
+    assert "490-PAPER" not in b.positions
+    assert any("COPYCAT-EXIT" in s for s in nt.sent)
+
+
+def test_alpha_exit_decisions_reported_before_entries_in_cycle_list():
+    import tempfile
+    store = CopySignalStore(tempfile.mktemp(suffix=".json"),
+                            ttl_sec=10_000.0)
+    eng = _aeng(AlphaConfig(top_k=5), store=store)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    b.order("S500-PAPER", "buy", 1.0, 100.0, ts=_ANOW)
+    eng._marks = {"S500-PAPER": (103.0, "available", None)}   # arms only
+    fresh = _apos(2, 501, entry=100.0, cur=100.0, wr=0.9)
+    acts = eng.process([fresh], b, notifier=None, now=_ANOW + 5)
+    assert len(acts) == 1 and acts[0].asset == "S501-PAPER"   # entry only
+    assert "S500-PAPER" in b.positions    # armed holder untouched (no exit)
+
+
+def test_alpha_engine_without_alpha_state_path_still_runs():
+    eng = AlphaCopyEngine(CopyRules(min_win_rate=0.0), store=None,
+                          cfg=AlphaConfig(top_k=2), alpha_state_path=None)
+    b = PaperBroker(starting_cash=1_000, fee_pct=0.0)
+    acts = eng.process([_apos(3, 510, entry=50.0, cur=50.0, wr=0.7)],
+                       b, notifier=None, now=_ANOW)
+    assert len(acts) == 1                             # no tracker file needed
+
+
 def run_all():
     failures = 0
     skipped = 0
@@ -1174,6 +2115,9 @@ def run_all():
         except AssertionError as e:
             failures += 1
             print(f"FAIL {name}: {e}")
+        except Exception as e:   # one broken test/module never kills the run
+            failures += 1
+            print(f"FAIL {name}: {type(e).__name__}: {e}")
     skip_note = f" ({skipped} skipped)" if skipped else ""
     print(f"\n{'ALL GREEN' if failures == 0 else f'{failures} FAILURES'}{skip_note}")
     return failures

@@ -9,6 +9,8 @@ import os
 from dataclasses import dataclass, field
 import time
 
+from demobot.resilience import load_state_file, save_state_file
+
 
 @dataclass
 class Position:
@@ -62,20 +64,23 @@ class PaperBroker:
         }
 
     def save(self, path: str) -> None:
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(self.to_dict(), f, indent=1)
-        os.replace(tmp, path)                      # atomic on POSIX
+        # atomic replace + one-generation .bak kept beside the primary
+        save_state_file(self.to_dict(), path)
 
     @classmethod
     def load(cls, path: str) -> "PaperBroker":
-        with open(path) as f:
-            d = json.load(f)
-        b = cls(starting_cash=d["starting_cash"], fee_pct=d["fee_pct"])
-        b.cash = d["cash"]
-        b.realized_pnl = d["realized_pnl"]
-        b.positions = {s: Position(**pd) for s, pd in d["positions"].items()}
-        b.fills = [Fill(**fd) for fd in d["fills"]]
+        def _construct(d):
+            b = cls(starting_cash=d["starting_cash"], fee_pct=d["fee_pct"])
+            b.cash = d["cash"]
+            b.realized_pnl = d["realized_pnl"]
+            b.positions = {s: Position(**pd) for s, pd in
+                           d["positions"].items()}
+            b.fills = [Fill(**fd) for fd in d["fills"]]
+            return b
+
+        b = load_state_file(path, loader=_construct)
+        if b is None:
+            b = cls()      # unrecoverable: fresh book, quota names intact
         return b
 
     def order(self, symbol: str, side: str, qty: float,
