@@ -218,6 +218,46 @@ Example live cycle (2026-12-07, dry-run alerts):
 - [x] Confluence bonus, per-leader copy cap, portfolio heat governor with FIFO eviction ([CONFLUENCE x7] observed live)
 - [ ] Telegram live-send untested (no bot token configured during dev; transport is the battle-tested `Notifier`)
 
+## Carry-Harvester (P2 — funding-carry, PAPER ONLY)
+
+Delta-neutral carry simulation: **spot long + perp short** on a Binance USD-M
+perpetual; revenue is the 8h funding paid by longs to shorts. Keyless
+(Binance public futures endpoints only). Nothing here places an order.
+
+- `demobot/carry_scanner.py` — ranks the perp universe by annualized funding
+  (`scan_top()`; universe derived from `exchangeInfo`, prices/funding from
+  `premiumIndex`). Filters leveraged tokens (UP/DOWN/BULL/BEAR) and exotic
+  wraps (dated delivery contracts like `ETHUSDT_270326`). Geo-blocks (451/403)
+  raise an informative `CarryScanError`.
+- `demobot/carry_bot.py` — `CarryBot` paper state machine
+  FLAT → OPEN → ROTATING. Entry cost = 4 legs × 2 bps + 2 bps slippage
+  (10 bps); the same bill again at exit (~0.20% round trip per $100).
+  Accrual: $100 at 0.02%/8h collects exactly $0.02 per interval. Exits on
+  2 consecutive negative *projected* intervals (`FUNDING-FLIP`) or a >15 bps
+  collapse of the perp premium vs entry (`BASIS-WORSE`). Rotation to a hotter
+  pair is gated: the yield uplift must beat the FULL exit+entry cost bill.
+  State persists to `state/carry_<PAIR>.json` (atomic write).
+- `demobot/fleet_member.py` — `FleetMemberMixin`
+  (`name()` / `equity_snapshot()` / `kill_switch_check()`): the standard
+  probe interface the future FleetCommander will consume. Deliberately NOT
+  wired into CarryBot yet.
+- `scripts/carry_scan.py` — live sweep + ranked table; archives JSON to
+  `vault/research/carry_scan_<date>.json`:
+
+  ```bash
+  python scripts/carry_scan.py            # keyless, ~1s, honest top-10
+  ```
+
+**Reality check (read before dreaming of 180%/yr):** the scanner's top
+prints are instantaneous — funding-mean-reverts. Historical evidence
+(vault/research RESEARCH_LOG R1: 7-year multi-pair sim +13.8%/yr, 3-year
+walk-forward Sharpe 3.37) supports a realistic **5–12%/yr net** expectation
+in the post-ETF funding-compression regime. Documented risks: funding can
+stay negative for whole quarters (Feb–Apr 2026), basis moves against you at
+unwind, ADL cascades can break hedged legs mid-flight (2026-10-10: $19B
+liquidated), and capacity is small — top-yield pairs are usually illiquid.
+Round-trip cost (~0.20%) eats weeks of carry at 5% APR: churn is the enemy.
+
 ## Strategy glue
 
 `scan_once()` returns dicts like
@@ -240,3 +280,4 @@ plug your own threshold logic into `run_loop()` or call `scan_once()` from a cro
 - [x] Webhook executor verified end-to-end (HTTP POST → fill → equity)
 - [x] Backtester harness on historical klines (paginated fetch, PaperBroker replay, report) — unit tests + real 365d BTCUSDT 1d run verified
 - [x] ccxt testnet adapter (`CcxtBroker`, env-only keys, FakeExchange-stubbed tests, `scripts/ccxt_smoke.py` keyless Binance probe verified)
+- [x] Carry-Harvester paper engine (scanner + state machine + real carry_scan archive) — 18 dedicated tests
