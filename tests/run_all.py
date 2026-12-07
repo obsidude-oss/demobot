@@ -3568,7 +3568,7 @@ from demobot.telemetry import parse_ts, week_label, write_snapshot  # noqa: E402
 def test_telemetry_buckets_by_iso_week_and_appends():
     # 2026-12-07 is Monday of ISO week 50; Dec 28 lands in 2026's 53rd week
     with _tempfile.TemporaryDirectory() as td:
-        p1 = write_snapshot(td, {"ts": 1_796_659_200, "fleet_equity": 99.9})
+        p1 = write_snapshot(td, {"ts": 1_796_601_600, "fleet_equity": 99.9})
         p2 = write_snapshot(td, {"ts": "2026-12-07T15:30:00+00:00",
                                  "fleet_equity": 99.7})
         p3 = write_snapshot(td, {"ts": 1_798_473_600, "note": "wk53"})  # 2026-12-28T00:00Z
@@ -3601,7 +3601,7 @@ def test_telemetry_requires_ts_inside_payload():
 def test_telemetry_atomic_write_leaves_no_tmp_litter():
     with _tempfile.TemporaryDirectory() as td:
         for i in range(3):
-            write_snapshot(td, {"ts": 1_796_659_200 + i * 3600, "i": i})
+            write_snapshot(td, {"ts": 1_796_601_600 + i * 3600, "i": i})
         litter = [f for f in os.listdir(td) if f.endswith(".tmp")]
         assert litter == []
         data = json.loads(open(os.path.join(td, "snap_2026-W50.json"),
@@ -3612,7 +3612,7 @@ def test_telemetry_atomic_write_leaves_no_tmp_litter():
 def test_telemetry_creates_missing_nested_dirs():
     with _tempfile.TemporaryDirectory() as td:
         nested = os.path.join(td, "vault", "perf_snapshots")
-        p = write_snapshot(nested, {"ts": 1_796_659_200, "x": 1})
+        p = write_snapshot(nested, {"ts": 1_796_601_600, "x": 1})
         assert os.path.isfile(p)
 
 
