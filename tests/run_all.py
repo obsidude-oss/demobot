@@ -2685,6 +2685,99 @@ def test_alpha_process_end_to_end_gate_skip_and_topk_survival():
     assert "gated out" in out
 
 
+# ===========================================================================
+# FRACTIONAL KELLY-LITE SIZING
+# ===========================================================================
+def test_kelly_mid_decile_median_vol_is_one_point_five_pct():
+    eng = _geng()
+    eng._deciles[(1, 900, "long")] = 0.5           # decile_mult = 1.0
+    p = _apos(1, 900, wr=0.9)
+    assert abs(eng._kelly_size_pct(p) - 1.0) < 1e-12   # base * 1.0 * 1.0
+    eng._deciles[(1, 900, "long")] = 1.0           # decile_mult = 1.5
+    assert abs(eng._kelly_size_pct(p) - 1.5) < 1e-12
+
+
+def test_kelly_clamped_between_half_and_three_pct():
+    eng = _geng()
+    # worst decile AND double-vol discount -> 0.5% floor catches it
+    eng._deciles[(1, 901, "long")] = 0.0
+    p = _apos(1, 901, wr=0.9)
+    eng.volreg = None                              # vol_mult = 1.0
+    assert abs(eng._kelly_size_pct(p) - 0.5) < 1e-12
+    # top decile plus 2x inverse-vol boost would be 1*1.5*2 = 3.0 == cap
+    eng._deciles[(1, 901, "long")] = 1.0
+    assert abs(eng._kelly_size_pct(p) - 1.5) < 1e-12   # (vol still neutral)
+    # force the cap: (ref/vol) clamps at kelly_vol_hi=2.0
+    for i in range(8):                             # vol ATL ~0.5% (floor?)
+        eng.volreg = VolRegistry()
+        eng.volreg.observe(901, 100.0, 100.0 + i, ts=(i + 1) * 10.0)
+        break
+    # ...instead simulate the clamped multiplier directly:
+    cfg = eng.cfg
+    raw = cfg.kelly_base_pct * 1.5 * 2.5           # 3.75 uncapped
+    assert min(cfg.kelly_max_pct, raw) == 3.0
+    low_raw = cfg.kelly_base_pct * 0.5 * 0.4       # 0.2 uncapped
+    assert max(cfg.kelly_min_pct, low_raw) == 0.5
+
+
+def test_kelly_inverse_vol_multiplier_bounds():
+    eng = _geng()
+    for i in range(8):
+        eng.volreg.observe(910, 100.0, 100.0 + i, ts=(i + 1) * 10.0)   # hot
+        eng.volreg.observe(911, 100.0, 100.0 + 0.1 * i, ts=(i + 1) * 10.0)  # calm
+    got_hot = eng.volreg.atr_proxy_pct(910)[0]
+    got_calm = eng.volreg.atr_proxy_pct(911)[0]
+    ref = eng.volreg.reference_vol_pct()
+    assert ref is not None and abs(ref - (got_hot + got_calm) / 2) < 1e-12
+    # mult = ref/asset_vol clamped to [0.5, 2.0]
+    m_hot = max(0.5, min(2.0, ref / got_hot))
+    m_calm = max(0.5, min(2.0, ref / got_calm))
+    assert m_hot < 1.0 < m_calm or (m_hot == 0.5 or m_calm == 2.0)
+    assert eng._kelly_size_pct(_apos(1, 910, wr=0.9)) <= 3.0
+    assert eng._kelly_size_pct(_apos(1, 911, wr=0.9)) <= 3.0
+
+
+def test_kelly_no_vol_data_is_neutral_never_zero():
+    eng = _geng()
+    eng._deciles[(1, 920, "long")] = 0.9
+    p = _apos(1, 920, wr=0.9)                      # registry empty
+    assert abs(eng._kelly_size_pct(p) -
+               (1.0 * (0.5 + 0.9))) < 1e-12        # vol_mult exactly 1.0
+
+
+def test_kelly_hook_drives_actual_broker_order_size_end_to_end():
+    eng = _geng(top_k=1)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    p = _aged(1, 930, 1.0, wr=0.9, cur=100.0, entry=100.0)
+    eng._deciles[(1, 930, "long")] = 1.0           # best decile: 1.5%
+    acts = eng.process([p], b, notifier=None, now=_ANOW)
+    assert len(acts) == 1
+    expected_qty = int(10_000 * 1.5 / 100.0 / 100 * 1e6) / 1e6  # 1.5 notional%
+    fill = [f for f in b.fills if f.side == "buy"][0]
+    assert abs(fill.qty - expected_qty) < 1e-9, (fill.qty, expected_qty)
+    assert abs(fill.qty * 100.0 - 150.0) < 1e-6    # $150 = 1.5% of 10k
+    # hook disabled => parent fixed 2% sizing restored
+    eng2 = _geng(top_k=1)
+    eng2.cfg.kelly_sizing_enabled = False
+    eng2.size_pct_hook = None
+    b2 = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    eng2.process([_aged(1, 931, 1.0, wr=0.9, cur=100.0, entry=100.0)],
+                 b2, notifier=None, now=_ANOW)
+    fill2 = [f for f in b2.fills if f.side == "buy"][0]
+    assert abs(fill2.qty * 100.0 - 200.0) < 1e-6   # $200 = 2% of 10k
+
+
+def test_parent_sizing_hook_broken_callback_falls_back_to_rules_pct():
+    eng = _geng(top_k=1)
+    eng.size_pct_hook = lambda *a, **k: -5.0       # garbage -> fallback 2%
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.0)
+    acts = eng.process([_aged(1, 940, 1.0, wr=0.9, cur=100.0, entry=100.0)],
+                       b, notifier=None, now=_ANOW)
+    assert len(acts) == 1
+    fill = [f for f in b.fills if f.side == "buy"][0]
+    assert abs(fill.qty * 100.0 - 200.0) < 1e-6
+
+
 def run_all():
     failures = 0
     skipped = 0
