@@ -1,0 +1,68 @@
+{
+ "label": "baseline",
+ "git_rev": "5dd4ca8",
+ "generated_at": "2026-12-07T05:45:32Z",
+ "cycles": 3,
+ "medians_ms": {
+  "health": 3035.3,
+  "book_fetch": 375.4,
+  "normalize": 1.9,
+  "enrich": 0.1,
+  "decide": 0.3,
+  "persist": 0.6,
+  "total": 3377.7
+ },
+ "runs": [
+  {
+   "total_ms": 7627.8,
+   "phases_ms": {
+    "health": 3173.6,
+    "book_fetch": 396.6,
+    "normalize": 2.3,
+    "enrich": 4054.4,
+    "decide": 0.5,
+    "persist": 0.5
+   },
+   "positions": 292,
+   "actions": 3,
+   "healthy": true,
+   "enriched_known": 292,
+   "book_changed": null,
+   "symbols_pages_fetch": 1
+  },
+  {
+   "total_ms": 3377.7,
+   "phases_ms": {
+    "health": 3035.3,
+    "book_fetch": 339.6,
+    "normalize": 1.9,
+    "enrich": 0.1,
+    "decide": 0.3,
+    "persist": 0.6
+   },
+   "positions": 292,
+   "actions": 3,
+   "healthy": true,
+   "enriched_known": 292,
+   "book_changed": null,
+   "symbols_pages_fetch": 1
+  },
+  {
+   "total_ms": 3324.5,
+   "phases_ms": {
+    "health": 2946.2,
+    "book_fetch": 375.4,
+    "normalize": 1.9,
+    "enrich": 0.1,
+    "decide": 0.3,
+    "persist": 0.6
+   },
+   "positions": 292,
+   "actions": 3,
+   "healthy": true,
+   "enriched_known": 292,
+   "book_changed": null,
+   "symbols_pages_fetch": 1
+  }
+ ]
+}
