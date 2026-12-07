@@ -2506,6 +2506,185 @@ def test_alpha_engine_exit_records_audit_trail_additive_schema():
     os.remove(tpath)
 
 
+# ===========================================================================
+# TRADE-QUALITY GATES — freshness / anti-cluster / fee-aware edge floor
+# ===========================================================================
+from datetime import datetime, timezone            # noqa: E402
+
+
+def _geng(**ckw):
+    cfg_kw = {"top_k": 3}
+    cfg_kw.update(ckw)
+    return _aeng(AlphaConfig(**cfg_kw))
+
+
+def _aged(trader, asset, age_h, **kw):
+    """Candidate whose leader opened the trade age_h hours before NOW."""
+    opened = datetime.fromtimestamp(_ANOW - age_h * 3600.0,
+                                    tz=timezone.utc).isoformat()
+    return _apos(trader, asset, opened=opened, **kw)
+
+
+def test_gate_freshness_accepts_young_available_positions():
+    eng = _geng()
+    ok, why = eng.quality_gates(_aged(1, 720, 5.0, wr=0.9),
+                                PaperBroker(), _ANOW)
+    assert ok, why
+    # exactly at the 72h boundary is ALREADY stale (strictly-less-than)
+    ok, why = eng.quality_gates(_aged(1, 721, 72.0, wr=0.9),
+                                PaperBroker(), _ANOW)
+    assert not ok and "freshness" in why and "72h" in why, why
+
+
+def test_gate_freshness_rejects_stale_bags_over_72h():
+    eng = _geng()
+    ok, why = eng.quality_gates(_aged(1, 722, 96.0, wr=0.99),
+                                PaperBroker(), _ANOW)
+    assert not ok and "gate:freshness" in why and "96.0h" in why, why
+
+
+def test_gate_freshness_requires_available_pricestatus():
+    eng = _geng()
+    p = _aged(1, 723, 2.0, wr=0.9, status="stale")
+    ok, why = eng.quality_gates(p, PaperBroker(), _ANOW)
+    assert not ok and "priceStatus" in why and "stale" in why, why
+
+
+def test_gate_freshness_unknown_age_modes():
+    # default: benefit of doubt; strict: reject with explanatory reason
+    eng = _geng()
+    p = _apos(1, 724, wr=0.9, opened=None)
+    ok, _ = eng.quality_gates(p, PaperBroker(), _ANOW)
+    assert ok
+    eng_strict = _geng(gate_reject_unknown_age=True)
+    ok, why = eng_strict.quality_gates(p, PaperBroker(), _ANOW)
+    assert not ok and "openedAt unparseable" in why, why
+
+
+def test_gate_cluster_caps_same_class_same_day_entries(cap=2):
+    eng = _geng()
+    eng.set_asset_meta({800: "stocks", 801: "stocks", 802: "etf",
+                        803: "stocks"})
+    # engine normally learns sym->assetId in observe_book(); stand-ins here
+    eng._sym_asset.update({"S800-PAPER": 800, "S801-PAPER": 801,
+                           "S802-PAPER": 802, "S803-PAPER": 803})
+    b = PaperBroker(starting_cash=10_000)
+    b.order("S800-PAPER", "buy", 0.1, 100.0, ts=_ANOW - 3600)
+    b.order("S801-PAPER", "buy", 0.1, 100.0, ts=_ANOW - 1800)
+    assert eng.same_day_cluster_counts(b, _ANOW) == {"stocks": 2}
+    # a different-cluster entry is welcome even while stocks is saturated
+    ok, why = eng.quality_gates(_aged(1, 802, 3.0, wr=0.9), b, _ANOW)
+    assert ok, why
+    # THIRD stocks entry same day: 2 existing + 1 > cap -> gated
+    ok, why = eng.quality_gates(_aged(1, 803, 3.0, wr=0.9), b, _ANOW)
+    assert not ok and "gate:cluster 'stocks'" in why and "> 2" in why, why
+
+
+def test_gate_cluster_window_excludes_old_positions_and_other_classes():
+    eng = _geng()
+    eng.set_asset_meta({810: "stocks", 811: "stocks", 820: "etf"})
+    eng._sym_asset.update({"S810-PAPER": 810, "S811-PAPER": 811,
+                           "S820-PAPER": 820})
+    b = PaperBroker(starting_cash=10_000)
+    b.order("S810-PAPER", "buy", 0.1, 100.0, ts=_ANOW - 25 * 3600)  # old
+    b.order("S820-PAPER", "buy", 0.1, 100.0, ts=_ANOW - 600)        # other class
+    assert eng.same_day_cluster_counts(b, _ANOW) == {"etf": 1}
+    ok, why = eng.quality_gates(_aged(1, 811, 1.0, wr=0.9), b, _ANOW)
+    assert ok, why                        # stocks bucket is EMPTY inside 24h
+
+
+def test_gate_cluster_disable_flag_restores_free_entry():
+    eng = _geng(anti_cluster_enabled=False)
+    eng.set_asset_meta({830: "stocks", 831: "stocks", 832: "stocks"})
+    eng._sym_asset.update({"S830-PAPER": 830, "S831-PAPER": 831,
+                           "S832-PAPER": 832})
+    b = PaperBroker(starting_cash=10_000)
+    b.order("S830-PAPER", "buy", 0.1, 100.0, ts=_ANOW - 600)
+    b.order("S831-PAPER", "buy", 0.1, 100.0, ts=_ANOW - 300)
+    ok, why = eng.quality_gates(_aged(1, 832, 1.0, wr=0.9), b, _ANOW)
+    assert ok, why
+
+
+def test_gate_cluster_correlated_assets_merge_across_classes():
+    eng = _geng(anti_cluster_corr_threshold=0.85)
+    eng.set_asset_meta({840: "stocks", 850: "etf", 851: "etf"})
+    b = PaperBroker(starting_cash=10_000)
+    b.order("S840-PAPER", "buy", 0.1, 100.0, ts=_ANOW - 600)
+    # 851 tracks 840's history EXACTLY (scaled) but sits in class "etf";
+    # BOTH 840 (class-merge impossible but same count) and correlated 850
+    # style twins must count toward the candidate's pressure via history.
+    for i in range(12):
+        eng.volreg.observe(840, 100.0, 100.0 + i, ts=(i + 1) * 10.0)
+        eng.volreg.observe(850, 100.0, 105.0 + i, ts=(i + 1) * 10.0)
+        eng.volreg.observe(851, 100.0, 103.0 + 2 * i, ts=(i + 1) * 10.0)
+    eng._sym_asset["S840-PAPER"] = 840
+    eng._sym_asset["S850-PAPER"] = 850
+    # candidate 851 (class etf like 850, but ALSO correlates with 840)
+    pressure = eng.cluster_pressure(851, b, _ANOW)
+    # holdings: S840 (stocks). correlated w/ 851? yes (perfect). class differs.
+    assert pressure == 1, pressure
+    b.order("S850-PAPER", "buy", 0.1, 105.0, ts=_ANOW - 300)
+    pressure2 = eng.cluster_pressure(851, b, _ANOW)
+    # now TWO holdings pressure 851: correlated 840 + same-class 850
+    assert pressure2 == 2, pressure2
+    ok, why = eng.quality_gates(_aged(1, 851, 1.0, wr=0.9), b, _ANOW)
+    assert not ok and "gate:cluster 'etf'" in why, why
+
+
+def test_gate_fee_edge_typical_costs_pass():
+    eng = _geng()
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.001)
+    p = _aged(1, 860, 2.0, wr=0.9)
+    est, tp = eng.round_trip_cost_pct(p, b)
+    assert abs(est - 0.45) < 1e-9          # 2 * 0.1% + 0.25% spread proxy
+    assert abs(tp - 6.0) < 1e-9            # no vol history -> fixed tp
+    ok, why = eng.quality_gates(p, b, _ANOW)
+    assert ok, why
+
+
+def test_gate_fee_edge_rejects_churn_when_costs_eat_the_reward():
+    # heavy-fee broker + vol-implied tiny tp bracket => edge disappears
+    eng = _geng()
+    eng._sym_asset["S861-PAPER"] = 861
+    for i in range(6):                     # ~1% per-step ATR -> tp ~2.9%
+        eng.volreg.observe(861, 100.0, 100.0 + i, ts=(i + 1) * 10.0)
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.005)   # 0.5% per leg!
+    p = _aged(1, 861, 2.0, wr=0.9)
+    est, tp = eng.round_trip_cost_pct(p, b)
+    assert tp < 3.5 and est > 1.2          # sanity: costs ~half the reward
+    ok, why = eng.quality_gates(p, b, _ANOW)
+    assert not ok and "gate:fee-edge" in why, why
+
+
+def test_gate_order_freshness_beats_cluster_reports_first_failure():
+    eng = _geng()
+    eng.set_asset_meta({870: "stocks", 871: "stocks"})
+    b = PaperBroker(starting_cash=10_000)
+    b.order("S870-PAPER", "buy", 0.1, 100.0, ts=_ANOW - 600)
+    b.order("S871-PAPER", "buy", 0.1, 100.0, ts=_ANOW - 300)
+    ok, why = eng.quality_gates(_aged(1, 872, 99.0, wr=0.9), b, _ANOW)
+    assert not ok and why.startswith("gate:freshness"), why
+
+
+def test_alpha_process_end_to_end_gate_skip_and_topk_survival():
+    # one stale candidate is gated OUT before the top-K cut, the fresh
+    # sibling still gets copied; the skip is logged as [COPYCAT-GATE]
+    import io
+    from contextlib import redirect_stdout
+    eng = _geng(top_k=1)
+    eng.set_asset_meta({880: "stocks", 881: "stocks"})
+    b = PaperBroker(starting_cash=10_000, fee_pct=0.001)
+    stale = _aged(1, 880, 100.0, wr=0.9)
+    fresh = _aged(2, 881, 1.0, wr=0.9)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        acts = eng.process([stale, fresh], b, notifier=None, now=_ANOW)
+    out = buf.getvalue()
+    assert len(acts) == 1 and acts[0].asset == "S881-PAPER"
+    assert "[COPYCAT-GATE]" in out and "gate:freshness" in out
+    assert "gated out" in out
+
+
 def run_all():
     failures = 0
     skipped = 0
