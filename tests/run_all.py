@@ -677,7 +677,9 @@ def test_race_session_min_notional_guard():
 # no live API key is ever loaded in tests.
 # ===========================================================================
 import tempfile                                    # noqa: E402
+import json                                        # noqa: E402
 import os                                          # noqa: E402
+import requests                                    # noqa: E402
 from demobot.centaur_client import (CentaurClient, TraderPosition,  # noqa: E402
                                     load_centaur_key,
                                     normalize_leaders_book)
@@ -925,6 +927,236 @@ def test_centaur_dup_key_and_symbol_defaults():
     assert p.symbol() == "A0-PAPER"            # enriched symbol exists
     anon = TraderPosition(trader_id=9, asset_id=31337, side="long")
     assert anon.symbol() == "ASSET31337-PAPER"  # defensive fallback
+
+
+class _FakeResp:
+    """Minimal requests.Response stand-in for transport-less client tests."""
+
+    def __init__(self, status=200, payload=None, headers=None):
+        self.status_code = status
+        self._payload = payload
+        self.headers = headers or {}
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no json body")
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+
+class _StubSession:
+    """Records every .get() and routes to a callable/handler."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls = []
+
+    def get(self, url, params=None, timeout=None, headers=None):
+        self.calls.append({"url": url, "params": dict(params or {}),
+                           "headers": dict(headers or {})})
+        return self.handler(url, dict(params or {}),
+                            dict(headers or {}), len(self.calls))
+
+
+def _route(fn) -> _StubSession:
+    return _StubSession(fn)
+
+
+def _fake_client(handler, **kw):
+    kw.setdefault("retries", 3)
+    kw.setdefault("backoff_base", 0.01)
+    c = CentaurClient(api_key="UNIT-TEST-KEY", base="http://unit.test", **kw)
+    c.session = _route(handler)
+    return c
+
+
+def _path_of(url):
+    return url.rsplit("/", 1)[-1]
+
+
+_ASSETS_PAGE_1 = {"success": True,
+                  "data": {"results": [
+                      {"id": 749, "symbol": "MSTR", "name": "Strategy"},
+                      {"id": 1038, "symbol": "HOOD", "name": "Robinhood"}],
+                      "meta": {"hasMore": False}}}
+
+
+def test_centaur_pooled_session_carries_api_key_every_call():
+    seen: list[tuple[str, dict]] = []
+
+    def handler(url, params, headers, n):
+        seen.append((url, headers))
+        if _path_of(url) == "health":
+            return _FakeResp(200, {"success": True})
+        if "leaders-book" in url:
+            return _FakeResp(200, _CENT_FAKE_BOOK)
+        return _FakeResp(200, _ASSETS_PAGE_1)
+
+    c = _fake_client(handler)
+    c.health()
+    c.leader_positions()
+    c.enrich_symbols(c._cached_positions)
+    assert len(seen) >= 3, seen
+    for url, h in seen:
+        assert h.get("x-api-key") == "UNIT-TEST-KEY", url
+        assert isinstance(url, str) and url.startswith("http")
+    assert c.request_count == len(seen)
+    assert "UNIT-TEST-KEY" not in repr(c) and "UNIT-TEST-KEY" not in str(c)
+
+
+def test_centaur_leaders_book_delta_skip_reuses_normalized_cache():
+    def handler(url, params, headers, n):
+        if "leaders-book" in url:
+            return _FakeResp(200, _CENT_FAKE_BOOK)
+        return _FakeResp(200, _ASSETS_PAGE_1)
+
+    c = _fake_client(handler)
+    p1 = c.leader_positions()
+    assert c.last_book_changed is True and len(p1) == 4
+    calls_before = len(c.session.calls)
+    p2 = c.leader_positions()             # identical body -> delta skip
+    assert c.last_book_changed is False
+    assert p2 is p1                        # cached list, zero re-normalize
+    assert p2[0].asset_symbol is None      # not yet enriched at this layer
+    # fetch still happens (one GET per cycle) — the skip is downstream
+    assert len(c.session.calls) == calls_before + 1
+    # changed payload -> fresh normalize + changed flag flips back
+    altered = json.loads(json.dumps(_CENT_FAKE_BOOK))
+    altered["data"]["portfolios"][0]["positions"] = \
+        altered["data"]["portfolios"][0]["positions"][:1]
+
+    def handler2(url, params, headers, n):
+        if "leaders-book" in url:
+            return _FakeResp(200, altered)
+        return _FakeResp(200, _ASSETS_PAGE_1)
+
+    c.session = _route(handler2)
+    p3 = c.leader_positions()
+    assert c.last_book_changed is True and p3 is not p1
+    assert len(p3) == 2      # 749 long kept + trader-42 short still present
+
+
+def test_centaur_leaders_book_etag_conditional_get_304():
+    ETAG = '"W/book-v1"'
+
+    def handler(url, params, headers, n):
+        if "leaders-book" not in url:
+            return _FakeResp(200, _ASSETS_PAGE_1)
+        if headers.get("If-None-Match") == ETAG:
+            return _FakeResp(304, None, {"ETag": ETAG})
+        return _FakeResp(200, _CENT_FAKE_BOOK, {"ETag": ETAG})
+
+    c = _fake_client(handler)
+    p1 = c.leader_positions()
+    assert c._book_etag == ETAG and c.last_book_changed is True
+    n_calls = len(c.session.calls)
+    p2 = c.leader_positions()              # 304 path
+    assert p2 is p1 and c.last_book_changed is False
+    # the conditional request went out with the stored validator
+    last_book_call = [x for x in c.session.calls[n_calls:]
+                      if "leaders-book" in x["url"]]
+    assert last_book_call[0]["headers"]["If-None-Match"] == ETAG
+    assert len(last_book_call) == 1
+
+
+_SMALL_BOOK = {"success": True, "data": {
+    "portfolios": [{"traderId": 2268, "rank": 1, "positions": [{
+        "positionId": 497794, "assetId": 749, "direction": "long",
+        "openPrice": 237.49, "currentPrice": 409.005,
+        "priceStatus": "available", "openReturnPercent": 72.22}]}]}}
+
+
+def test_centaur_assets_disk_cache_typed_symbols_and_ttl_expiry(tmpdir=None):
+    import tempfile as _tf
+    import copy as _copy
+    cache = _tf.mktemp(suffix="-assets.json")
+
+    def handler(url, params, headers, n):
+        if _path_of(url) == "assets":
+            return _FakeResp(200, _ASSETS_PAGE_1)
+        if "leaders-book" in url:
+            return _FakeResp(200, _SMALL_BOOK)
+        return _FakeResp(200, {"success": True})
+
+    c = _fake_client(handler, assets_cache_path=cache,
+                     assets_ttl_sec=3600.0)
+    pos = c.leader_positions()
+    known = c.enrich_symbols(pos)
+    assert c.last_assets_source == "network" and known == 1
+    assert c._symbols[749].symbol == "MSTR" and \
+        c._symbols[749].id == 749                       # typed AssetMeta
+    assert os.path.exists(cache)
+    assets_calls_first_client = sum(
+        1 for x in c.session.calls if _path_of(x["url"]) == "assets")
+
+    c2 = _fake_client(handler, assets_cache_path=cache,
+                      assets_ttl_sec=3600.0)
+    pos2 = c2.leader_positions()
+    known2 = c2.enrich_symbols(pos2)
+    assets_hits_client2 = sum(
+        1 for x in c2.session.calls if _path_of(x["url"]) == "assets")
+    assert assets_hits_client2 == 0                      # disk cache, free
+    assert c2.last_assets_source == "disk"
+    assert known2 == known
+
+    # stale beyond TTL -> back to the network, cache rewritten
+    raw = json.load(open(cache))
+    raw["saved_at"] -= 2 * 3600.0
+    json.dump(raw, open(cache, "w"))
+    c3 = _fake_client(handler, assets_cache_path=cache,
+                      assets_ttl_sec=3600.0)
+    c3.enrich_symbols(c3.leader_positions())
+    assert sum(1 for x in c3.session.calls
+               if _path_of(x["url"]) == "assets") == 1  # 1 network page refetch
+    assert c3.last_assets_source == "network"
+
+    # corrupt cache file is ignored, never crashes the poll loop
+    with open(cache, "w") as f:
+        f.write("{not json")
+    c4 = _fake_client(handler, assets_cache_path=cache)
+    assert c4.enrich_symbols(c4.leader_positions()) >= 1
+
+
+def test_centaur_health_memoized_until_ttl_window_passes():
+    def handler(url, params, headers, n):
+        assert _path_of(url) == "health"
+        return _FakeResp(200, {"success": True})
+
+    c = _fake_client(handler, health_ttl_sec=600.0)
+    h1 = c.health()
+    h2 = c.health()                       # inside TTL -> memo, no network
+    assert h1["ok"] and h2["endpoint"] == "/health"
+    assert sum(1 for x in c.session.calls if _path_of(x["url"]) == "health") == 1
+    assert c.request_count == 1
+    c.health(force=True)                  # forced probe bypasses the memo
+    assert sum(1 for x in c.session.calls if _path_of(x["url"]) == "health") == 2
+
+
+def test_centaur_backoff_sleep_curve_and_status_error_capture():
+    import demobot.centaur_client as _cc
+    sleeps = []
+    real_sleep = _cc.time.sleep
+    _cc.time.sleep = lambda s: sleeps.append(round(s, 3))
+    try:
+        attempts = {"n": 0}
+
+        def handler(url, params, headers, n):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                return _FakeResp(503, None)
+            return _FakeResp(200, {"success": True})
+
+        c = _fake_client(handler, retries=3, backoff_base=0.8)
+        j = c._get("/health")
+        assert j == {"success": True} and attempts["n"] == 3
+        # exponential w/ jitter: 0.8..1.05 then 1.6..1.85 -> strictly growing
+        assert len(sleeps) == 2 and sleeps[1] > sleeps[0] >= 0.8
+        assert c.request_count == 3
+    finally:
+        _cc.time.sleep = real_sleep
 
 
 def run_all():

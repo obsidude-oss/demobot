@@ -13,6 +13,8 @@ printed, or embedded in exceptions; __repr__ is overridden to prove it.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import random
 import time
@@ -20,9 +22,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
 
 DEFAULT_BASE = "https://api.centaur.io/v2"
 ENV_VAR = "CENTAUR_API_KEY"
+# id->symbol map barely changes (new listings only): 24h disk-cache TTL
+DEFAULT_ASSETS_TTL_SEC = 24 * 3600
+# liveness info decays slowly; probe at most this often (book fetch doubles
+# as a connectivity proof every cycle regardless)
+DEFAULT_HEALTH_TTL_SEC = 300.0
+BOOK_UNCHANGED_SENTINEL = object()          # for 304 Not Modified bodies
 
 
 def load_centaur_key(env_var: str = ENV_VAR,
@@ -167,7 +176,10 @@ class CentaurClient:
 
     def __init__(self, api_key: str | None = None, base: str = DEFAULT_BASE,
                  timeout: float = 15.0, retries: int = 3,
-                 backoff_base: float = 0.8):
+                 backoff_base: float = 0.8,
+                 assets_cache_path: str | None = None,
+                 assets_ttl_sec: float = DEFAULT_ASSETS_TTL_SEC,
+                 health_ttl_sec: float = DEFAULT_HEALTH_TTL_SEC):
         self.base = base.rstrip("/")
         self.timeout = timeout
         self.retries = max(1, retries)
@@ -181,6 +193,24 @@ class CentaurClient:
         self._health_path = None      # memoized by health()
         self._symbols: dict[int, AssetMeta] = {}
         self._symbols_pages_fetch = 0
+        # ---- perf: keep-alive connection pool (one TLS handshake total) ----
+        self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
+        self.request_count = 0
+        # ---- perf: leaders-book delta detection (hash / ETag) ----
+        self._book_etag: str | None = None
+        self._book_hash: str | None = None
+        self._cached_positions: list[TraderPosition] | None = None
+        self.last_book_changed: bool | None = None   # set by leaders_book()
+        # ---- perf: disk cache for /assets symbol map ----
+        self.assets_ttl_sec = assets_ttl_sec
+        self.health_ttl_sec = health_ttl_sec
+        self._assets_cache_path = assets_cache_path or (
+            Path(__file__).resolve().parents[1] / "state"
+            / "assets_symbol_cache.json")
+        self.last_assets_source: str | None = None   # disk|memory|network
 
     # key never leaks: hide it in repr/str
     def __repr__(self) -> str:
@@ -189,23 +219,56 @@ class CentaurClient:
 
     __str__ = __repr__
 
-    def _get(self, path: str, params: dict | None = None) -> dict:
-        """One retried GET; on exhaustion raises RuntimeError (message
-        carries status/URL only, never headers)."""
+    def _headers(self, extra: dict | None = None) -> dict:
+        h = {"x-api-key": self._api_key}
+        if extra:
+            h.update(extra)
+        return h
+
+    def _session_get(self, path: str, params: dict | None = None,
+                     extra_headers: dict | None = None):
+        """Single GET over the pooled session; returns the raw Response.
+        Never raises for HTTP status (caller inspects .status_code)."""
+        url = f"{self.base}/{path.lstrip('/')}"
+        self.request_count += 1
+        return self.session.get(url, params=params, timeout=self.timeout,
+                                headers=self._headers(extra_headers))
+
+    def _get(self, path: str, params: dict | None = None,
+             extra_headers: dict | None = None,
+             accept_not_modified: bool = False):
+        """One retried GET.  Returns parsed JSON, or BOOK_UNCHANGED_SENTINEL
+        when the server answers 304 Not Modified (accept_not_modified=True).
+        On exhaustion raises RuntimeError (message carries status/URL only,
+        never headers)."""
         url = f"{self.base}/{path.lstrip('/')}"
         last_err = "unknown"
         for attempt in range(self.retries):
             try:
-                r = requests.get(url, params=params, timeout=self.timeout,
-                                 headers={"x-api-key": self._api_key})
+                r = self._session_get(path, params, extra_headers)
+                if r.status_code == 304 and accept_not_modified:
+                    return BOOK_UNCHANGED_SENTINEL
                 if r.status_code >= 500 or r.status_code == 429:
-                    last_err = f"HTTP {r.status_code}"
+                    # exponential backoff with jitter; honor Retry-After
+                    ra = r.headers.get("Retry-After") if r.headers else None
+                    try:
+                        hint = float(ra) if ra else None
+                    except (TypeError, ValueError):
+                        hint = None
+                    if hint is not None:
+                        time.sleep(min(hint, 30.0) if attempt == 0
+                                   else min(hint, 30.0))
                 else:
                     r.raise_for_status()
+                    etag = (r.headers or {}).get("ETag")
+                    if etag:
+                        self._resp_etag = etag
                     return r.json()
             except requests.RequestException as exc:
                 # requests messages contain the URL, not our custom header
                 last_err = f"{type(exc).__name__}: {exc}"
+            else:
+                last_err = f"HTTP {r.status_code}"
             if attempt + 1 < self.retries:
                 delay = self.backoff_base * (2 ** attempt) + \
                     random.uniform(0, 0.25)
@@ -214,8 +277,16 @@ class CentaurClient:
                            f"{self.retries} attempts ({last_err})")
 
     # --------------------------- endpoints ---------------------------------
-    def health(self) -> dict:
-        """Cheap liveness probe. Prefers /health; falls back to /feed."""
+    def health(self, force: bool = False) -> dict:
+        """Cached liveness probe (max one probe per health_ttl_sec window).
+
+        Poll-loop callers treat a successful leaders-book fetch as implicit
+        connectivity proof, so /health(/feed) round-trips drop to ~1 per TTL
+        instead of every cycle."""
+        now = time.monotonic()
+        memo = getattr(self, "_health_memo", None)
+        if not force and memo and (now - memo["at"]) < self.health_ttl_sec:
+            return memo["result"]
         for path in ("/health", "/feed"):
             try:
                 j = self._get(path, {"limit": 1} if path.endswith("feed")
@@ -224,16 +295,57 @@ class CentaurClient:
                 continue
             if isinstance(j, dict):
                 self._health_path = path
-                return {"ok": bool(j.get("success")),
-                        "endpoint": path,
-                        "raw_keys": sorted(k for k in j.keys())}
-        return {"ok": False, "endpoint": None, "raw_keys": []}
+                result = {"ok": bool(j.get("success")),
+                          "endpoint": path,
+                          "cached": False,
+                          "raw_keys": sorted(k for k in j.keys())}
+                self._health_memo = {"at": now, "result": result}
+                return result
+        return {"ok": False, "endpoint": None, "cached": False, "raw_keys": []}
 
-    def leaders_book(self) -> dict:
-        """Raw JSON dict of /signals/leaders-book (~60-80 KB)."""
+    @staticmethod
+    def _body_hash(payload) -> str:
+        try:
+            if isinstance(payload, (bytes, str)):
+                raw = payload
+            else:
+                raw = json.dumps(payload, sort_keys=True,
+                                 separators=(",", ":"))
+            return hashlib.sha256(raw.encode("utf-8")
+                                  if isinstance(raw, str) else raw).hexdigest()
+        except (TypeError, ValueError):
+            return ""
+
+    def leaders_book(self, delta: bool = True) -> dict:
+        """Raw JSON dict of /signals/leaders-book (~60-80 KB).
+
+        delta=True: when the upstream calculationAt/body is byte-identical to
+        the previous fetch (body sha256, upgraded to ETag If-None-Match once
+        the server advertises one), the previously-parsed payload is returned
+        and normalization + enrichment + downstream judging are skippable —
+        detectable via ``last_book_changed``.
+        """
+        if delta and self._book_etag:
+            j = self._get("/signals/leaders-book",
+                          extra_headers={"If-None-Match": self._book_etag},
+                          accept_not_modified=True)
+            if j is BOOK_UNCHANGED_SENTINEL:
+                self.last_book_changed = False
+                return self._last_book_raw                # type: ignore[attr-defined]
+        elif delta and self._book_hash and self._cached_positions:
+            # ETag not advertised by server: fall back to body-hash compare;
+            # here we MUST re-download to learn the new body.
+            pass
         j = self._get("/signals/leaders-book")
         if not isinstance(j, dict):
             raise RuntimeError("leaders-book: non-object JSON")
+        self._last_book_raw = j
+        h = self._body_hash(j)
+        self.last_book_changed = (h != self._book_hash)
+        self._book_hash = h
+        etag = getattr(self, "_resp_etag", None)
+        if etag:
+            self._book_etag = etag
         return j
 
     def feed(self, asset_ids: list[int] | None = None,
@@ -244,11 +356,70 @@ class CentaurClient:
             params["assetId"] = ",".join(str(a) for a in asset_ids)
         return self._get("/feed", params)
 
-    def leader_positions(self) -> list[TraderPosition]:
-        """Fetch + normalize in one call (what CopyCat polls)."""
-        return normalize_leaders_book(self.leaders_book())
+    def leader_positions(self, delta: bool = True) -> list[TraderPosition]:
+        """Fetch + normalize in one call (what CopyCat polls).
+
+        delta=True: on a byte-identical leaders-book (see leaders_book()), the
+        previously normalized position list is returned as-is — skipping
+        normalize + enrichment windows.  ``last_book_changed`` tells callers
+        whether fresh normalization happened this call.
+        """
+        j = self.leaders_book(delta=delta)
+        if j is self._last_book_raw and self.last_book_changed is False \
+                and self._cached_positions is not None:
+            return self._cached_positions
+        positions = normalize_leaders_book(j)
+        self._cached_positions = positions
+        return positions
 
     # ----------------------- symbol enrichment -----------------------------
+    def _load_assets_disk(self) -> int:
+        """Hydrate the in-memory symbol map from the disk cache when fresh.
+
+        Returns count loaded; sets last_assets_source='disk'.  Corrupt/stale
+        files are ignored (they are a cache, never source of truth).
+        """
+        path = self._assets_cache_path
+        try:
+            with open(path) as f:
+                raw = json.load(f)
+            saved_at = float(raw["saved_at"])
+            if time.time() - saved_at <= self.assets_ttl_sec and \
+                    raw.get("version") == 1:
+                n = 0
+                for sid, meta in (raw.get("symbols") or {}).items():
+                    try:
+                        aid = int(sid)
+                    except (TypeError, ValueError):
+                        continue
+                    self._symbols[aid] = AssetMeta(
+                        id=aid, symbol=meta.get("symbol") or "",
+                        name=meta.get("name") or "")
+                    n += 1
+                if n:
+                    self.last_assets_source = "disk"
+                return n
+        except (OSError, ValueError, TypeError, KeyError):
+            return 0
+        return 0
+
+    def _save_assets_disk(self) -> None:
+        """Atomic best-effort persist of the symbol map (never fatal)."""
+        path = self._assets_cache_path
+        try:
+            os.makedirs(os.path.dirname(str(path)) or ".", exist_ok=True)
+            tmp = f"{path}.tmp"
+            payload = {"version": 1, "saved_at": time.time(),
+                       "ttl_sec": self.assets_ttl_sec,
+                       "symbols": {aid: {"symbol": m.symbol,
+                                         "name": m.name}
+                                   for aid, m in self._symbols.items()}}
+            with open(tmp, "w") as f:
+                json.dump(payload, f, separators=(",", ":"))
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
     def _page_assets(self, cursor: str | None = None) -> tuple[list[dict],
                                                                dict]:
         params = {"limit": "50"}      # API rejects pageSize/page; limit<=50
@@ -264,7 +435,8 @@ class CentaurClient:
 
         Returns the new cache size.  Cursor-paginated (meta.nextCursor);
         stops after max_pages, or early once `until_covered` ids are all
-        seen, so the poll loop stays cheap.
+        seen (lazy-symbol: only the pages covering *new* assetIds), so the
+        poll loop stays cheap.
         """
         cursor: str | None = None
         pending = set(until_covered or ())
@@ -286,14 +458,25 @@ class CentaurClient:
             else:
                 break
         self._symbols_pages_fetch += 1
+        self.last_assets_source = "network"
+        self._save_assets_disk()
         return len(self._symbols)
 
     def enrich_symbols(self, positions: list[TraderPosition]) -> int:
-        """Fill .asset_symbol in-place from cache; refresh once if needed."""
-        missing = [p.asset_id for p in positions
-                   if p.asset_id not in self._symbols]
-        if missing and self._symbols_pages_fetch == 0:
-            self.refresh_symbols(until_covered=set(missing))
+        """Fill .asset_symbol in-place from cache; hydrate/refresh only for
+        assetIds still unknown: 1st memory, then 24h disk cache, then the
+        paginated network catalogue (early-stopped once the missing ids are
+        covered)."""
+        missing = {p.asset_id for p in positions
+                   if p.asset_id not in self._symbols}
+        if missing:
+            if self._symbols_pages_fetch == 0 and \
+                    self.last_assets_source != "disk":
+                self._load_assets_disk()
+            missing = {aid for aid in missing
+                       if aid not in self._symbols}
+            if missing:
+                self.refresh_symbols(until_covered=missing)
         n = 0
         for p in positions:
             meta = self._symbols.get(p.asset_id)

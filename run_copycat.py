@@ -24,7 +24,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from demobot.centaur_client import CentaurClient
-from demobot.copycat import CopyRuleEngine, CopyRules, CopySignalStore
+from demobot.copycat import CopyRuleEngine, CopyRules
+from demobot import copycat_alpha
 from demobot.notifier import Notifier
 from demobot.paper import PaperBroker
 
@@ -43,18 +44,31 @@ def _sigint(_sig, _frm):
 def run_cycle(client: CentaurClient, engine: CopyRuleEngine,
               broker: PaperBroker, notifier: Notifier,
               verbose: bool = False) -> dict:
+    t0 = time.perf_counter()
     hb = client.health()
     positions = client.leader_positions()
-    enriched = client.enrich_symbols(positions)
+    book_changed = client.last_book_changed
+    if not book_changed and positions:
+        # byte-identical book: cached positions already carry enriched
+        # symbols from the cycle that first saw this payload
+        enriched, enriched_txt = None, "delta-skip"
+    else:
+        enriched = client.enrich_symbols(positions)
+        enriched_txt = f"{enriched}"
 
     if hb.get("ok"):
         print(f"[poll] Centaur healthy via {hb['endpoint']} | "
               f"leaders={len(set(p.trader_id for p in positions))} "
               f"| open positions={len(positions)} "
-              f"| symbols known={enriched}/{len(positions)}")
+              f"| symbols known={enriched_txt}/{len(positions)}")
     else:
         print("[poll] WARN Centaur health check degraded; continuing with "
               f"leaders-book fetch ({len(positions)} positions)")
+
+    raw_book = copycat_alpha.raw_book_of(client)   # confluence + exit marks
+    observer = getattr(engine, "observe_book", None)
+    if raw_book is not None and callable(observer):
+        observer(raw_book, positions)
 
     actions = engine.process(positions, broker, notifier=notifier)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -64,15 +78,22 @@ def run_cycle(client: CentaurClient, engine: CopyRuleEngine,
 
     longs = sum(1 for p in positions if p.side == "long")
     eq = broker.equity({})
+    cycle_ms = (time.perf_counter() - t0) * 1000
+    assets_src = getattr(client, "last_assets_source", None)
     print(f"[poll] filterable longs={longs} shorts="
           f"{len(positions) - longs} | copies fired={len(actions)} "
           f"| paper equity={eq:.2f} cash={broker.cash:.2f} "
-          f"open positions={len(broker.positions)}")
+          f"open positions={len(broker.positions)} | "
+          f"cycle={cycle_ms:.0f}ms book="
+          f"{'fresh' if book_changed else 'cached'}"
+          f"{' assets=' + assets_src if assets_src else ''}")
     if verbose:
         for a in actions:
             print("   ", a.telegram_line())
     return {"healthy": bool(hb.get("ok")), "positions": len(positions),
-            "copies": len(actions), "equity": eq}
+            "copies": len(actions), "equity": eq,
+            "cycle_ms": round(cycle_ms, 1),
+            "book_changed": bool(book_changed)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -103,8 +124,8 @@ def main(argv: list[str] | None = None) -> int:
         broker = PaperBroker.load(str(BROKER_PATH))
     else:
         broker = PaperBroker(starting_cash=args.start_capital)
-    engine = CopyRuleEngine(rules, store=CopySignalStore(str(STORE_PATH),
-                                                         rules.dedup_ttl_sec))
+    engine = copycat_alpha.make_engine(rules, store_path=str(STORE_PATH),
+                                       state_dir=str(STATE_DIR))
     assert engine.store is not None
     notifier = Notifier(prefix="[CopyCat TG]\n")
     client = CentaurClient()
