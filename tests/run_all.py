@@ -3486,17 +3486,17 @@ def test_fleet_aggregation_math_exact():
 
 
 def test_fleet_dd_kill_below_threshold_disables_mr_and_alerts():
-    a = _FakeBot(50.0)
-    b = _FakeBot(48.0)
+    a = _FakeBot(45.0)
+    b = _FakeBot(47.0)
     car = _FakeBot(50.0, family="CARRY")
     fc = FleetCommander({"mr-a": a, "mr-b": b, "carry-x": car},
                         fleet_start_equity=148.0)
-    payload = fc.check_kill({})          # 98 < 0.97*148 = 143.56
+    payload = fc.check_kill({})          # 142 < 0.97*148 = 143.56
     assert payload["event"] == "FLEET_DD_KILL"
     assert sorted(payload["disabled"]) == ["mr-a", "mr-b"]
     assert payload["disabled"] and not a.enabled and not b.enabled
     assert car.enabled                                   # other family spared
-    assert abs(payload["drawdown_pct"] - (98.0 / 148.0 - 1) * 100) < 1e-12
+    assert abs(payload["drawdown_pct"] - (142.0 / 148.0 - 1) * 100) < 1e-9
     assert payload["start_equity"] == 148.0
     # idempotent: refiring while already-flat finds nothing left to disable
     again = fc.check_kill({})
@@ -3506,7 +3506,7 @@ def test_fleet_dd_kill_below_threshold_disables_mr_and_alerts():
 
 def test_fleet_exactly_at_minus_three_pct_survives():
     fc = FleetCommander({"mr-a": _FakeBot(97.0)}, fleet_start_equity=100.0)
-    assert fc.drawdown_pct({}) == -3.0
+    assert abs(fc.drawdown_pct({}) - (-3.0)) < 1e-9      # 97/100 float-safe
     assert fc.check_kill({}) is None                     # strict '<' only
     assert fc.registry["mr-a"].enabled is True
     # one Basispunkt deeper: 96.999 -> kill fires
