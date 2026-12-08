@@ -4020,6 +4020,91 @@ def test_fleet_io_registry_discovery_starts_baseline():
     shutil.rmtree(d)
 
 
+# ===========================================================================
+# PERF-DASHBOARD (P4) — telemetry-week aggregation, sparkline, markdown
+# ===========================================================================
+_spec_dash = _impspec.spec_from_file_location(
+    "fleet_dashboard", os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "scripts", "fleet_dashboard.py"))
+dash = _impspec.module_from_spec(_spec_dash)
+_spec_dash.loader.exec_module(dash)
+
+
+def test_dashboard_sparkline_quantisation_exact():
+    sp = dash.SPARK_CHARS
+    assert dash.sparkline([]) == ""
+    assert dash.sparkline([5.0]) == sp[3]            # single point: mid rung
+    assert dash.sparkline([5.0, 5.0, 5.0]) == sp[3] * 3    # flat: middle rung
+    vals = [0.0, 7.0]                                # endpoints pin min/max
+    assert dash.sparkline(vals) == sp[0] + sp[7]
+    ramp = [float(i) for i in range(8)]              # perfectly monotone ramp
+    assert dash.sparkline(ramp) == sp                # every rung exactly once
+    long = [float(i) for i in range(100)]            # cap-safe quantisation
+    line = dash.sparkline(long)
+    assert line[0] == sp[0] and line[-1] == sp[7]
+    assert all(line[i] <= line[i + 1] for i in range(len(line) - 1))
+
+
+def test_dashboard_collect_merges_sorts_and_dedupes_week_files():
+    import tempfile as tf
+    d = tf.mkdtemp(prefix="dash-unittest-")
+    # week files dumped unordered across AND within files
+    with open(os.path.join(d, "snap_2026-W49.json"), "w") as fh:
+        json.dump([{"ts": 100.0, "fleet_equity": 90.0},
+                   {"ts": 300.0, "fleet_equity": 110.0},
+                   "garbage-row",
+                   {"ts": "no-ts", "fleet_equity": 1.0}], fh)
+    with open(os.path.join(d, "snap_2026-W50.json"), "w") as fh:
+        json.dump([{"ts": 200.0, "fleet_equity": 100.0},
+                   {"ts": 100.0, "fleet_equity": 90.5}], fh)   # dup ts: wins
+    with open(os.path.join(d, "not-a-snapshot.json"), "w") as fh:
+        fh.write("{}")                               # never picked up
+    pts = dash.collect_equity_points(d)
+    assert [(p["ts"], p["fleet_equity"]) for p in pts] == \
+        [(100.0, 90.5), (200.0, 100.0), (300.0, 110.0)]
+    with open(os.path.join(d, "snap_broken.json"), "w") as fh:
+        fh.write("{corrupt")
+    assert len(dash.collect_equity_points(d)) == 3    # corrupt file skipped
+
+
+def test_dashboard_render_week_table_and_end_to_end_file():
+    import tempfile as tf
+    d = tf.mkdtemp(prefix="dash-render-unittest-")
+    # 2026-12-07T00:00Z = W50; 2026-11-30T00:00Z = W49
+    with open(os.path.join(d, "snap_2026-W49.json"), "w") as fh:
+        json.dump([{"ts": 1_796_515_200, "fleet_equity": 10_000.0},
+                   {"ts": 1_796_522_400, "fleet_equity": 9_900.0}], fh)
+    with open(os.path.join(d, "snap_2026-W50.json"), "w") as fh:
+        json.dump([{"ts": 1_796_601_600, "fleet_equity": 9_891.83},
+                   {"ts": 1_796_700_000, "fleet_equity": 9_995.0},
+                   {"ts": 1_796_700_001, "fleet_equity": 9_950.0}], fh)
+    pts = dash.collect_equity_points(d)
+    rows = dash.week_table(pts)
+    assert [r["week"] for r in rows] == ["2026-W49", "2026-W50"]
+    assert rows[0]["n"] == 2 and abs(rows[0]["delta_pct"] - (-1.0)) < 1e-9
+    assert abs(rows[1]["min"] - 9_891.83) < 1e-9
+    assert abs(rows[1]["max"] - 9_995.0) < 1e-9
+    assert abs(rows[1]["last"] - 9_950.0) < 1e-9
+    assert abs(rows[1]["delta_pct"] - (9_950.0 / 9_891.83 - 1) * 100) < 1e-6
+    md = dash.render_md(pts, d, generated="GEN-STAMP")
+    out = os.path.join(d, "dashboard_latest.md")
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(md)
+    text = open(out, encoding="utf-8").read()
+    assert "FLEET PERF DASHBOARD — GEN-STAMP" in text
+    assert "| 2026-W49 | 2 | 9900.00 | 10000.00 | 9900.00 | -1.00% |" in text
+    assert "| 2026-W50 | 3 | 9891.83 | 9995.00 | 9950.00 |" in text
+    assert dash.SPARK_CHARS[0] in text and dash.SPARK_CHARS[7] in text
+    assert "net:" in text
+    # empty archive: friendly note, file still written, no exception
+    empty = tf.mkdtemp(prefix="dash-empty-unittest-")
+    md2 = dash.render_md([], empty, generated="GEN2")
+    assert "No telemetry snapshots yet" in md2
+    with open(os.path.join(empty, "dashboard_latest.md"), "w") as fh:
+        fh.write(md2)
+    assert os.path.getsize(os.path.join(empty, "dashboard_latest.md")) > 0
+
+
 def run_all():
     failures = 0
     skipped = 0
