@@ -4212,8 +4212,8 @@ def test_audit_secret_patterns_flag_markers_and_long_assignments():
     _wfile(os.path.join(repo, "src", "clean.py"),
            "import os\nKEY = os.environ.get('CENTAUR_API_KEY')\n")
     _wfile(os.path.join(repo, "src", "marker.py"),
-           "BASE_URL='https://api.live'</> " + "pa_" + "pk_live"
-           + " placeholder doc\n")
+           "BASE_URL='https://api.live'\nTOKEN='" + "pa_"
+           + "pk_live_ABCDEF1234567890abcdef" + "'\n")
     long_key = "X" * 120
     # build the leak at runtime so this tracked test file never itself
     # contains an `*_API_KEY=` + 100-char run (would trip check 5!) nor a
