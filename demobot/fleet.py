@@ -32,6 +32,40 @@ class FleetCommander:
         self.start_equity = fleet_start_equity
         self.dd_kill_pct = dd_kill_pct
         self._kill_latched = False            # one alert per kill episode
+        # VIEW-ONLY foreign members (e.g. the copycat daemon's broker JSON):
+        # id -> zero-arg snapshot provider; never written to, never disabled.
+        self.externals: dict[str, object] = {}
+
+    # ---- external members (view-only) --------------------------------------
+    def register_external(self, member_id: str,
+                          snapshot_provider) -> None:
+        """Register a read-only member whose equity comes from a callback.
+
+        The provider must return a dict with at least an 'equity' float.
+        Providers are polled lazily on every aggregation; a raising provider
+        degrades to equity 0.0 + an 'error' note instead of killing the fleet.
+        """
+        self.externals[member_id] = snapshot_provider
+
+    def external_snapshots(self) -> dict[str, dict]:
+        snaps = {}
+        for mid, fn in self.externals.items():
+            try:
+                snaps[mid] = dict(fn())
+            except Exception as e:                     # noqa: BLE001 — resilient
+                snaps[mid] = {"member": mid, "equity": 0.0,
+                              "external_failed": True,
+                              "error": f"{type(e).__name__}: {e}"}
+        return snaps
+
+    def external_equities(self) -> dict[str, float]:
+        return {mid: float(s.get("equity", 0.0))
+                for mid, s in self.external_snapshots().items()}
+
+    def per_member_equity(self, mark_prices: dict[str, float]) -> dict[str, float]:
+        out = self.per_bot_equity(mark_prices)
+        out.update(self.external_equities())
+        return out
 
     # ---- aggregation ------------------------------------------------------
     def per_bot_equity(self, mark_prices: dict[str, float]) -> dict[str, float]:
@@ -39,7 +73,7 @@ class FleetCommander:
                 for bid, bot in self.registry.items()}
 
     def fleet_equity(self, mark_prices: dict[str, float]) -> float:
-        return sum(self.per_bot_equity(mark_prices).values())
+        return sum(self.per_member_equity(mark_prices).values())
 
     def drawdown_pct(self, mark_prices: dict[str, float]) -> float:
         """Negative percent when underwater (e.g. -3.0 == exactly at ceiling)."""
@@ -99,12 +133,15 @@ class FleetCommander:
     def snapshot(self, mark_prices: dict[str, float],
                  ts: float | None = None) -> dict:
         per_bot = self.per_bot_equity(mark_prices)
-        eq = sum(per_bot.values())
+        externals = self.external_snapshots()
+        eq = sum(per_bot.values()) + \
+            sum(float(s.get("equity", 0.0)) for s in externals.values())
         return {
             "ts": ts if ts is not None else time.time(),
             "fleet_equity": eq,
             "start_equity": self.start_equity,
             "per_bot": per_bot,
+            "external": externals,
             "drawdown_pct": (eq / self.start_equity - 1.0) * 100.0,
             "kill_latched": self._kill_latched,
         }

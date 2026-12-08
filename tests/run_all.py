@@ -3550,7 +3550,8 @@ def test_fleet_snapshot_shape_and_dd_math():
     fc = FleetCommander({"mr-a": a, "mr-b": b}, fleet_start_equity=95.0)
     snap = fc.snapshot({"AAAUSDT": 21.0}, ts=1_765_000_000.0)
     assert set(snap) == {"ts", "fleet_equity", "start_equity", "per_bot",
-                         "drawdown_pct", "kill_latched"}
+                         "external", "drawdown_pct", "kill_latched"}
+    assert snap["external"] == {}                    # no externals registered
     assert snap["ts"] == 1_765_000_000.0
     assert snap["per_bot"]["mr-a"] == 66.0 and snap["per_bot"]["mr-b"] == 50.0
     assert snap["fleet_equity"] == 116.0
@@ -3900,6 +3901,123 @@ def test_grid_scan_csv_writer_roundtrip():
         back = list(csv.DictReader(open(path, encoding="utf-8")))
     assert back[0]["symbol"] == "XUSDT" and back[0]["verdict"] == "ARMED-GRID"
     assert back[1]["center"] == "" and back[1]["verdict"] == "TRENDING-NOPE"
+
+
+# ===========================================================================
+# FLEET IO — view-only copycat bridge + register_external unification
+# ===========================================================================
+from demobot.fleet_io import (copycat_provider, fleet_registry,  # noqa: E402
+                              load_copycat_equity)
+
+
+def _cc_fixture(state_dir="/tmp/fleetio-unittest"):
+    import shutil
+    if os.path.isdir(state_dir):
+        shutil.rmtree(state_dir)
+    os.makedirs(state_dir, exist_ok=True)
+    # fixture mirrors the REAL daemon-written shape (PaperBroker dump)
+    raw = {"starting_cash": 10_000.0, "fee_pct": 0.001, "cash": 9_492.197253,
+           "realized_pnl": -102.676283,
+           "positions": {"SP500-PAPER": {"symbol": "SP500-PAPER", "qty": 2.0,
+                                         "entry_price": 100.0,
+                                         "opened_ts": 1.0},
+                         "RSP-PAPER": {"symbol": "RSP-PAPER", "qty": 1.0,
+                                       "entry_price": 200.0,
+                                       "opened_ts": 2.0}},
+           "fills": []}
+    with open(os.path.join(state_dir, "copycat_broker.json"), "w") as fh:
+        json.dump(raw, fh)
+    return state_dir
+
+
+def test_fleet_io_copycat_equity_parsed_view_only():
+    d = _cc_fixture()
+    snap = load_copycat_equity(d)
+    assert snap is not None
+    assert snap["member"] == "copycat/tg" and snap["family"] == "COPYCAT"
+    # cash 9492.197253 + 2.0*100 (marked at entry) + 1.0*200 = 9892.197253
+    assert abs(snap["equity"] - (9_492.197253 + 400.0)) < 1e-6
+    assert abs(snap["realized_net"] - (-102.676283)) < 1e-9
+    assert snap["positions"] == {"SP500-PAPER": 2.0, "RSP-PAPER": 1.0}
+    assert snap["view_only"] is True and snap["state"] == "EXTERNAL-VIEW"
+    # live marks override entry valuation: 2*110 + 1*190
+    snap2 = load_copycat_equity(d, marks={"SP500-PAPER": 110.0,
+                                          "RSP-PAPER": 190.0})
+    assert abs(snap2["equity"] - (9_492.197253 + 410.0)) < 1e-6
+    # VIEW-ONLY discipline: the state file byte-identical after reads
+    before = open(os.path.join(d, "copycat_broker.json"), "rb").read()
+    for _ in range(3):
+        load_copycat_equity(d)
+    assert open(os.path.join(d, "copycat_broker.json"), "rb").read() == before
+    assert sorted(os.listdir(d)) == ["copycat_broker.json"]   # no writes, no .bak
+
+
+def test_fleet_io_missing_or_corrupt_daemon_state_never_raises():
+    d = "/tmp/fleetio-empty-unittest"
+    import shutil
+    if os.path.isdir(d):
+        shutil.rmtree(d)
+    assert load_copycat_equity(d) is None              # nothing there yet
+    os.makedirs(d)
+    with open(os.path.join(d, "copycat_broker.json"), "w") as fh:
+        fh.write("{broken json from a mid-write daemon")
+    assert load_copycat_equity(d) is None              # degraded, not crashed
+
+
+def test_fleet_register_external_folds_view_only_equity_into_totals():
+    d = _cc_fixture("/tmp/fleetio-reg-unittest")
+    fc = FleetCommander({"grid-x": _FakeBot(100.0)}, fleet_start_equity=150.0)
+    assert fc.fleet_equity({}) == 100.0                # before: bots only
+    fc.register_external("copycat/tg", copycat_provider(d))
+    per = fc.per_member_equity({})
+    assert abs(per["grid-x"] - 100.0) < 1e-9
+    assert abs(per["copycat/tg"] - (9_492.197253 + 400.0)) < 1e-6
+    assert abs(fc.fleet_equity({}) - (100.0 + 9_892.197253)) < 1e-6
+    assert fc.per_bot_equity({}) == {"grid-x": 100.0}  # registry stays clean
+    # provider failure degrades to 0 + error note, never kills the fleet
+    fc.register_external("broken/ext", lambda: 1 / 0)
+    snap = fc.external_snapshots()["broken/ext"]
+    assert snap["external_failed"] is True and snap["equity"] == 0.0
+    assert "ZeroDivision" in snap["error"]
+    assert abs(fc.fleet_equity({}) - (100.0 + 9_892.197253)) < 1e-6
+
+
+def test_fleet_register_external_excluded_from_dd_kill_and_in_snapshot():
+    d = _cc_fixture("/tmp/fleetio-kill-unittest")
+    a = _FakeBot(45.0)                                 # MR-family bot
+    fc = FleetCommander({"mr-a": a}, fleet_start_equity=10_500.0)
+    fc.register_external("copycat/tg", copycat_provider(d))
+    # fleet equity ~ 45 + 9892.20 = 9937.20 -> dd ~ -5.36% < -3%: kill zone
+    payload = fc.check_kill({})
+    assert payload is not None and payload["event"] == "FLEET_DD_KILL"
+    assert payload["disabled"] == ["mr-a"]             # ONLY owned bots die
+    assert not a.enabled
+    snap = fc.external_snapshots()["copycat/tg"]
+    assert snap.get("enabled", True) is True           # externals untouchable
+    assert "enabled" not in snap                       # never mutated
+    # telemetry snapshot carries the external alongside per_bot
+    s = fc.snapshot({}, ts=1.0)
+    assert "copycat/tg" in s["external"] and s["per_bot"] == {"mr-a": 45.0}
+
+
+def test_fleet_io_registry_discovery_starts_baseline():
+    d = "/tmp/fleetio-regdisc-unittest"
+    import shutil
+    if os.path.isdir(d):
+        shutil.rmtree(d)
+    os.makedirs(d)
+    _cc_fixture(d)
+    car = CarryBot("FATYIELDUSDT", state_dir=d)
+    car.save()
+    grid = GridBot("NBUSDT", state_dir=d)
+    assert grid.arm([95.0, 105.0] * 150, ts=1.0)
+    reg, start = fleet_registry(d)
+    ids = set(reg)
+    assert ids == {"carry/fatyieldusdt", "grid/NBUSDT"}, ids
+    assert abs(start - (10_000.0 + 100.0 + 100.0)) < 1e-9
+    assert reg["carry/fatyieldusdt"].state in ("FLAT", "ROTATING")
+    assert reg["grid/NBUSDT"].state == "RANGING"
+    shutil.rmtree(d)
 
 
 def run_all():
