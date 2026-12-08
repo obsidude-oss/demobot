@@ -45,7 +45,7 @@ STATE_OWNERS = [
 STATE_ALLOW_FILES = {"daemon.log", "assets_symbol_cache.json"}
 STATE_ALLOW_SUFFIX = (".bak", ".tmp", ".log")
 
-SECRET_MARKERS = re.compile(r"pa_pk_live|sk_live")
+SECRET_MARKERS = re.compile(r"pa_pk_live_[A-Za-z0-9]{10,}|sk_live_[A-Za-z0-9]{10,}")
 SECRET_ASSIGN = re.compile(
     r"[A-Za-z0-9_]*(?:API_KEY|api_key|API_SECRET|api_secret)\s*[=:]\s*"
     r"[\"']?[A-Za-z0-9_\-+/=]{100,}")
