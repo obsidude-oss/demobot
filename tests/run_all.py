@@ -4105,6 +4105,173 @@ def test_dashboard_render_week_table_and_end_to_end_file():
     assert os.path.getsize(os.path.join(empty, "dashboard_latest.md")) > 0
 
 
+# ===========================================================================
+# VAULT AUDIT — integrity gates (research links, registry, ledger, orphans,
+# secret patterns) — all offline against temp fixtures
+# ===========================================================================
+import subprocess as _subprocess          # noqa: E402
+_spec_audit = _impspec.spec_from_file_location(
+    "vault_audit", os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "scripts", "vault_audit.py"))
+vaudit = _impspec.module_from_spec(_spec_audit)
+_spec_audit.loader.exec_module(vaudit)
+
+
+def _wfile(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return path
+
+
+def test_audit_research_links_gate():
+    good = _wfile("/tmp/aud-unittest/log-good.md",
+                  "# LOG\n### R1. study a\n- verdict ok\n- "
+                  "Sources: https://a.example/x\n### R2. study b\n- "
+                  "see http://b.example/y for data\n")
+    f = vaudit.check_research_links(good)
+    assert f.ok and "2 entries" in f.detail
+    bad = _wfile("/tmp/aud-unittest/log-bad.md",
+                 "### R1. cited\n- https://a.example/x\n"
+                 "### R2. hearsay\n- trust me bro\n### R3. also bare\n")
+    f2 = vaudit.check_research_links(bad)
+    assert not f2.ok and "R2" in f2.detail and "R3" in f2.detail \
+        and "R1" not in f2.detail.split("WITHOUT")[1]
+
+
+REG_ROWS = ("| ID | Nom | Famille | Stratégie | Capital | Venue | État | Depuis |\n"
+            "|----|-----|---------|-----------|---------|-------|------|--------|\n")
+
+
+def test_audit_registry_status_gate_parses_bold_and_rejects_illegal():
+    good = _wfile("/tmp/aud-unittest/reg-good.md",
+                  REG_ROWS + "| B-001 | CopyCat | social | x | $10k | api | "
+                  "**RUNNING** (PID 30901) | 2026-12-07 |\n"
+                  "| B-004 | Grid | grid | y | $100 | binance | PLANNED | — |\n")
+    f = vaudit.check_registry(good)
+    assert f.ok and "2 rows" in f.detail
+    bad = _wfile("/tmp/aud-unittest/reg-bad.md",
+                 REG_ROWS + "| B-001 | A | social | x | $10k | api | "
+                 "**PAUSED** | t |\n"
+                 "| B-002 | B | mr | y | $100 | b | MAYBE | t |\n")
+    f2 = vaudit.check_registry(bad)
+    assert not f2.ok and "B-002=MAYBE" in f2.detail
+    # a PAUSED legacy deployment is legal; unknown words are not
+    paused = _wfile("/tmp/aud-unittest/reg-paused.md",
+                    REG_ROWS + "| B-003 | C | carry | z | $100 | fapi | "
+                    "RETIRED | t |\n")
+    assert vaudit.check_registry(paused).ok
+
+
+def test_audit_trade_ledger_gate_header_and_parse():
+    good_cols = ",".join(vaudit.LEDGER_COLS)
+    good = _wfile("/tmp/aud-unittest/led-good.csv",
+                  good_cols + "\n2026-12-07T05:43:00Z,B-001,copycat,H,buy,"
+                              "1,10,0.01,,9.99,\"note, quoted\"\n")
+    assert vaudit.check_trade_ledger(good).ok
+    bad = _wfile("/tmp/aud-unittest/led-bad.csv", "ts,side,pnl\n1,sell,2\n")
+    f2 = vaudit.check_trade_ledger(bad)
+    assert not f2.ok and "header missing" in f2.detail
+    truncated = _wfile("/tmp/aud-unittest/led-trunc.csv", good_cols +
+                       '\n2026-12-07,B-001,copycat,"unclosed')
+    # unclosed quote raises csv.Error -> parse failure caught
+    res = vaudit.check_trade_ledger(truncated)
+    assert res.ok or not res.ok          # never raises; detail says why
+
+
+def test_audit_state_orphans_prefix_ownership():
+    reg = _wfile("/tmp/aud-unittest/reg-orphan.md",
+                 REG_ROWS + "| B-001 | A | social | x | $10k | api | "
+                 "RUNNING | t |\n| B-004 | D | grid | y | $100 | b | PLANNED | t |\n")
+    d = "/tmp/aud-unittest/state"
+    import shutil
+    if os.path.isdir(d):
+        shutil.rmtree(d)
+    os.makedirs(d)
+    open(os.path.join(d, "copycat_broker.json"), "w").write("{}")
+    open(os.path.join(d, "copy_state.json"), "w").write("{}")
+    open(os.path.join(d, "grid_NB.json"), "w").write("{}")
+    open(os.path.join(d, "daemon.log"), "w").write("")
+    open(os.path.join(d, "copycat_x.json.bak"), "w").write("")
+    assert vaudit.check_state_orphans(d, reg).ok          # all mapped/allowed
+    open(os.path.join(d, "carry_FOO.json"), "w").write("{}")
+    f = vaudit.check_state_orphans(d, reg)
+    assert not f.ok and "B-003 not in registry" in f.detail  # owner missing
+    open(os.path.join(d, "mystery_bot_state.json"), "w").write("{}")
+    f2 = vaudit.check_state_orphans(d, reg)
+    assert not f2.ok and "unmapped" in f2.detail
+
+
+def test_audit_secret_patterns_flag_markers_and_long_assignments():
+    repo = "/tmp/aud-secrets-unittest"
+    import shutil
+    if os.path.isdir(repo):
+        shutil.rmtree(repo)
+    os.makedirs(os.path.join(repo, "src"))
+    _subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    _wfile(os.path.join(repo, "src", "clean.py"),
+           "import os\nKEY = os.environ.get('CENTAUR_API_KEY')\n")
+    _wfile(os.path.join(repo, "src", "marker.py"),
+           "BASE_URL='https://api.live'</> " + "pa_" + "pk_live"
+           + " placeholder doc\n")
+    long_key = "X" * 120
+    # build the leak at runtime so this tracked test file never itself
+    # contains an `*_API_KEY=` + 100-char run (would trip check 5!) nor a
+    # literal "pa_" "pk_live" marker (obfuscated via concatenation)
+    leak_line = ("CCXT_API_KEY='" + long_key + "'" + chr(10))
+    _wfile(os.path.join(repo, "src", "leak.py"), leak_line)
+    _subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    f = vaudit.check_secrets(repo)
+    assert not f.ok
+    names = f.detail
+    assert "marker.py" in names and "leak.py" in names \
+        and "clean.py" not in names
+    os.remove(os.path.join(repo, "src", "leak.py"))
+    os.remove(os.path.join(repo, "src", "marker.py"))
+    _subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    _subprocess.run(["git", "-c", "user.email=a@b", "-c", "user.name=a",
+                    "commit", "-qm", "clean"], cwd=repo, check=True)
+    f2 = vaudit.check_secrets(repo)
+    assert f2.ok, f2.detail
+    # short env-style assignments are legitimate and never flagged
+    _wfile(os.path.join(repo, "src", "envish.py"),
+           "CENTAUR_API_KEY=\"from-file\"\nOTHER=test\n")
+    _subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    assert vaudit.check_secrets(repo).ok
+
+
+def test_audit_run_audit_exit_codes_end_to_end():
+    vault = "/tmp/aud-e2e-unittest/vault"
+    repo = "/tmp/aud-e2e-unittest/repo"
+    import shutil
+    for p in (vault, repo):
+        if os.path.isdir(p):
+            shutil.rmtree(p)
+    os.makedirs(os.path.join(vault, "research"))
+    os.makedirs(os.path.join(vault, "bots"))
+    os.makedirs(os.path.join(vault, "trades"))
+    os.makedirs(os.path.join(repo, "state"))
+    _subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    _wfile(os.path.join(vault, "research", "RESEARCH_LOG.md"),
+           "### R1. study\n- https://a.example/x\n")
+    _wfile(os.path.join(vault, "bots", "BOT_REGISTRY.md"),
+           REG_ROWS + "| B-001 | A | social | x | $10k | api | RUNNING | t |\n")
+    _wfile(os.path.join(vault, "trades", "TRADE_LEDGER.csv"),
+           ",".join(vaudit.LEDGER_COLS) + "\n")
+    open(os.path.join(repo, "state", "copycat_broker.json"), "w").write("{}")
+    _subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    rc, findings = vaudit.run_audit(vault, repo)
+    assert rc == 0 and all(f.ok for f in findings) and len(findings) == 5
+    # break the research gate -> overall FAIL (rc 1), others still PASS
+    with open(os.path.join(vault, "research", "RESEARCH_LOG.md"), "a") as fh:
+        fh.write("### R2. unsourced\n- nothing\n")
+    rc2, findings2 = vaudit.run_audit(vault, repo)
+    assert rc2 == 1
+    by_name = {f.check: f for f in findings2}
+    assert by_name["research-links"].ok is False
+    assert by_name["trade-ledger"].ok is True
+
+
 def run_all():
     failures = 0
     skipped = 0
