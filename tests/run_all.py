@@ -3657,6 +3657,251 @@ def test_scan_csv_writer_roundtrip():
     assert back[1]["z"] == "" and back[1]["verdict"] == "OFF"
 
 
+# ===========================================================================
+# P3 GRID-KEEPER — corridor math, layered fill model, breakout kill, cooldown
+# ===========================================================================
+from demobot.grid import (BREAK_TAG, EXITED, IDLE, RANGING,  # noqa: E402
+                          GridBot, net_roundtrip_bps)
+
+_CORR_A = [95.0, 105.0] * 150                   # oscillating: mean 100, ADX~0
+
+
+def _gtmp():
+    return tempfile.mkdtemp(prefix="grid-unittest-")
+
+
+def test_grid_corridor_math_exact():
+    g = GridBot("GT1USDT", state_dir=_gtmp())
+    plan = g.plan_corridor(_CORR_A)
+    assert plan is not None
+    assert abs(plan["center"] - 100.0) < 1e-9
+    assert abs(plan["width"] - 10.0) < 1e-9
+    assert abs(plan["corridor_low"] - 95.0) < 1e-9
+    assert abs(plan["corridor_high"] - 105.0) < 1e-9
+    assert abs(plan["step_price"] - 1.2) < 1e-9   # 120bps of centre 100
+    assert plan["buy_levels"] == [98.8, 97.6, 96.4]    # 3 levels per side
+    assert plan["sell_levels"] == [101.2, 102.4, 103.6]  # mirrored at centre
+    # kill bounds sit a further width/2 beyond the corridor edges
+    assert abs(plan["kill_down"] - 90.0) < 1e-9
+    assert abs(plan["kill_up"] - 110.0) < 1e-9
+    # every level lies strictly INSIDE the corridor
+    assert all(plan["corridor_low"] < lv < plan["corridor_high"]
+               for lv in plan["buy_levels"] + plan["sell_levels"])
+
+
+def test_grid_narrow_or_flat_corridor_refuses_arm():
+    g = GridBot("GT2USDT", state_dir=_gtmp())
+    assert g.plan_corridor([100.0] * 300) is None       # zero range
+    assert g.plan_corridor([100.0]) is None             # insufficient history
+    # width 2 puts the nearest buy level (98.8) OUTSIDE the 99-101 corridor
+    narrow = [99.0, 101.0] * 150
+    assert g.plan_corridor(narrow) is None
+    assert g.arm(narrow, ts=1.0) is False
+    assert g.state == IDLE                              # never ranged
+
+
+def test_grid_arm_requires_three_consecutive_sideways_sweeps():
+    osc = [98.0, 102.0] * 150                            # ADX~0 -> SIDEWAYS
+    g = GridBot("GT3USDT", state_dir=_gtmp())
+    assert g.observe(osc, ts=1_000.0) == [] and g.state == IDLE   # sweep 1
+    assert g.observe(osc, ts=1_100.0) == [] and g.state == IDLE   # sweep 2
+    g.observe(osc, ts=1_200.0)                           # sweep 3: ARMS
+    assert g.state == RANGING and g.last_event == "ARMED"
+    assert abs(g.center - 100.0) < 1e-9
+    # a trending tape: first ramp sweep BREACHES the osc corridor -> natural
+    # breakout kill + cooldown; hysteresis holds SIDEWAYS for sweeps 1-2,
+    # then confirms the trend and the sideways streak resets
+    g2 = GridBot("GT3BUSDT", state_dir=_gtmp())
+    for i in range(3):
+        g2.observe(osc, ts=2_000.0 + i)
+    assert g2.state == RANGING
+    ramp = [100.0 + i for i in range(300)]
+    for i in range(5):
+        g2.observe(ramp, ts=3_000.0 + i)
+    assert g2.karma["breakouts"] == 1 and g2.state == EXITED
+    assert abs(g2.re_arm_ts - (3_000.0 + 6 * 3600.0)) < 1e-9
+    assert g2.sideways_streak == 0
+    for i in range(2):                                   # only 2 sideways back
+        g2.observe(osc, ts=24_600.0 + i)                 # cooldown just expired
+    assert g2.state == EXITED
+    g2.observe(osc, ts=24_620.0)                         # 3rd fresh sweep arms
+    assert g2.state == RANGING
+
+
+def test_grid_roundtrip_netting_hand_computed():
+    g = GridBot("GT4USDT", state_dir=_gtmp())
+    assert g.arm(_CORR_A, ts=1_000.0)
+    o = g.cycle(98.8, ts=1_100.0)                        # cross DOWN to level
+    assert len(o) == 1 and o[0]["tag"] == "GRID-FILL"
+    assert o[0]["level"] == 98.8 and o[0]["side"] == "buy"
+    buy_fill = 98.8 * 1.0002                             # 2bps slip up
+    assert abs(o[0]["price"] - buy_fill) < 1e-9
+    qty = round((100.0 / 6) / buy_fill, 8)               # capital/6 levels
+    assert o[0]["qty"] == 0.16865723 == qty
+    assert abs(o[0]["tp"] - 100.0) < 1e-9                # next grid step up
+    orders = g.cycle(105.0, ts=1_200.0)                  # cross UP through tp
+    assert len(orders) == 1 and orders[0]["tag"] == "GRID-TP"
+    sell_fill = 100.0 * 0.9998                           # 2bps slip down
+    assert abs(orders[0]["price"] - 99.98) < 1e-9
+    # hand-computed broker algebra (fees 4bps both legs, slips 2bps)
+    exp_realized = (99.98 - buy_fill) * qty              # 0.19568286...
+    assert abs(g.broker.realized_pnl - 0.19568286453520267) < 1e-9
+    fee_bill = (buy_fill + 99.98) * qty * 0.0004
+    net = exp_realized - fee_bill                        # fees netted
+    assert abs(g.karma["realized_net_total"] - 0.18227125779669676) < 1e-9
+    assert abs(net - 0.18227125779669676) < 1e-9
+    net_bps = net / (buy_fill * qty) * 1e4
+    assert abs(net_bps - 109.36275255070606) < 1e-9      # vs buy-fill notional
+    # realized round trip lands within rounding dust of the designed margin
+    assert abs(net_bps - net_roundtrip_bps(120, 4, 2)) < 2.0
+    assert g.karma["roundtrips"] == 1 and g.lots == []
+    # envelope: $100 seeded, roundtrip turned a paper profit
+    assert abs(g.broker.cash - (100.0 + net)) < 1e-9
+    assert "GT4USDT" not in g.broker.positions           # flat between trips
+
+
+def test_grid_breakout_kill_boundary_and_flatten():
+    # exactly ON the kill bound survives ("beyond" = strictly outside)
+    g = GridBot("GT5USDT", state_dir=_gtmp())
+    assert g.arm(_CORR_A, ts=1_000.0)
+    assert g.cycle(98.8, ts=1_100.0)[0]["side"] == "buy"
+    # boundary close: NO kill (110 is not BEYOND centre + width); the held
+    # lot legitimately takes profit on the way up
+    tp_o = g.cycle(110.0, ts=1_150.0)
+    assert len(tp_o) == 1 and tp_o[0]["tag"] == "GRID-TP"
+    assert g.state == RANGING
+    # a fresh grid dies the instant the close is strictly beyond the bound;
+    # layered descent first: 105 -> 96.4 crosses ALL remaining buy levels
+    g2 = GridBot("GT5BUSDT", state_dir=_gtmp())
+    assert g2.arm(_CORR_A, ts=2_000.0)
+    fills = g2.cycle(96.4, ts=2_100.0)
+    assert sorted(o["level"] for o in fills) == [96.4, 97.6, 98.8]
+    assert len(g2.lots) == 3
+    # one candle plunges through centre - width while holding + unfilled-free:
+    # flatten every lot at market with the kill tag, disarm, start cooldown
+    orders = g2.cycle(89.999999, ts=2_200.0)
+    assert len(orders) == 3
+    assert all(o["tag"] == BREAK_TAG and o["side"] == "sell" for o in orders)
+    assert abs(orders[0]["price"] - 89.999999 * 0.9998) < 1e-9
+    assert g2.state == EXITED and g2.karma["breakouts"] == 1
+    assert g2.lots == [] and "GT5BUSDT" not in g2.broker.positions
+    assert abs(g2.re_arm_ts - (2_200.0 + 6 * 3600.0)) < 1e-9
+    # same drill upward: hold into the upper breach -> same kill treatment
+    g3 = GridBot("GT5CUSDT", state_dir=_gtmp())
+    assert g3.arm(_CORR_A, ts=3_000.0)
+    assert g3.cycle(98.8, ts=3_100.0)[0]["side"] == "buy"
+    assert g3.cycle(105.0, ts=3_150.0)[0]["tag"] == "GRID-TP"    # exit first
+    assert g3.cycle(98.8, ts=3_200.0)[0]["side"] == "buy"        # re-enter
+    breach = g3.cycle(110.000001, ts=3_300.0)
+    assert len(breach) == 1 and breach[0]["tag"] == BREAK_TAG
+    assert abs(breach[0]["price"] - 110.000001 * 0.9998) < 1e-9
+    assert g3.state == EXITED and g3.karma["breakouts"] == 1
+
+
+def test_grid_rearm_cooldown_six_hours():
+    g = GridBot("GT6USDT", state_dir=_gtmp())
+    assert g.arm(_CORR_A, ts=1_000.0)
+    g.flatten(99.0, 1_050.0)
+    g.state = EXITED                                     # kill aftermath
+    g.karma["breakouts"] = 1
+    g.re_arm_ts = 1_000.0 + 6 * 3600.0                   # 22_600
+    osc = [98.0, 102.0] * 150
+    for i in range(5):                                   # sweeps pile up...
+        g.observe(osc, ts=1_100.0 + i)
+    assert g.state == EXITED                             # ...but cooldown holds
+    assert g.observe(osc, ts=22_599.0) == [] and g.state == EXITED
+    g.observe(osc, ts=22_600.0)                          # cooldown elapsed
+    assert g.state == RANGING
+    assert abs(g.center - 100.0) < 1e-9                  # corridor re-armed
+
+
+def test_grid_no_fill_grace_is_a_pure_noop():
+    g = GridBot("GT7USDT", state_dir=_gtmp())
+    assert g.arm(_CORR_A, ts=1_000.0)
+    for px, t in ((100.0, 1_100.0), (99.9, 1_200.0), (100.1, 1_300.0),
+                  (100.0, 1_400.0)):
+        assert g.cycle(px, ts=t) == []                   # no level touched
+        assert g.state == RANGING and g.lots == []
+        assert abs(g.broker.cash - 100.0) < 1e-9         # cash untouched
+        assert abs(g.broker.realized_pnl) < 1e-12
+    assert g.last_event == "ARMED" and g.karma["roundtrips"] == 0
+
+
+def test_grid_persistence_roundtrip_additive_and_litter_free():
+    d = _gtmp()
+    g = GridBot("GT8USDT", state_dir=d)
+    assert g.arm(_CORR_A, ts=1_000.0)
+    assert g.cycle(98.8, ts=1_100.0)                     # one open lot
+    path = g.save()
+    import os
+    assert os.path.basename(path) == "grid_GT8USDT.json"
+    assert not [f for f in os.listdir(d) if f.endswith(".tmp")]
+    g2 = GridBot.load("GT8USDT", state_dir=d)
+    assert g2.state == RANGING
+    assert g2.center == g.center and g2.width == g.width
+    assert g2.buy_levels == g.buy_levels and g2.filled == g.filled
+    assert len(g2.lots) == 1 and abs(g2.lots[0]["qty"] - 0.16865723) < 1e-9
+    assert abs(g2.broker.cash - g.broker.cash) < 1e-9
+    assert g2.karma == g.karma
+    # the resumed lot still exits exactly on its take-profit
+    orders = g2.cycle(105.0, ts=1_500.0)
+    assert len(orders) == 1 and orders[0]["tag"] == "GRID-TP"
+    # additive discipline: only the grid file lives here, no clobbering
+    assert os.listdir(d) == ["grid_GT8USDT.json", "grid_GT8USDT.json.bak"]
+
+
+def test_grid_design_margin_helper_and_fleet_snapshot_shape():
+    assert net_roundtrip_bps(120, 4, 2) == 108.0         # the canonical grid
+    assert net_roundtrip_bps(60, 4, 2) == 48.0
+    assert net_roundtrip_bps(10, 4, 2) == -2.0           # economically dead
+    g = GridBot("GT9USDT", state_dir=_gtmp())
+    snap = g.equity_snapshot()
+    assert snap["member"] == "grid/GT9USDT" and snap["family"] == "GRID"
+    assert snap["state"] == "IDLE" and snap["equity"] == 100.0
+    assert snap["realized_net"] == 0.0 and snap["open_lots"] == 0
+    assert json.dumps(snap)                              # JSON-safe
+    assert g.family == "GRID" and g.strategy == "GRID-KEEPER"
+
+
+# ===========================================================================
+# GRID-SCAN SCRIPT — offline verdict logic + CSV writer
+# ===========================================================================
+_spec_grid = _impspec.spec_from_file_location(
+    "grid_scan", os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "scripts", "grid_scan.py"))
+gscan = _impspec.module_from_spec(_spec_grid)
+_spec_grid.loader.exec_module(gscan)
+
+
+def test_grid_scan_verdict_matrix():
+    corr = [95.0, 105.0] * 150                           # oscillating range
+    r = gscan.analyze("GV1USDT", corr, corr, corr)
+    assert r["verdict"] == "ARMED-GRID" and r["regime"] == "SIDEWAYS"
+    assert r["buy_levels"] == 3 and r["inside_pct"] > 2.5
+    thin = [99.4, 100.6] * 150                           # sideways but skinny
+    r2 = gscan.analyze("GV2USDT", thin, thin, thin)
+    assert r2["verdict"] == "RANGE-CANDIDATE" and r2["regime"] == "SIDEWAYS"
+    ramp = [100.0 + i for i in range(300)]               # trending -> nope
+    r3 = gscan.analyze("GV3USDT", ramp, ramp, ramp)
+    assert r3["verdict"] == "TRENDING-NOPE" and r3["regime"].startswith("TREND")
+
+
+def test_grid_scan_csv_writer_roundtrip():
+    rows = [{"symbol": "XUSDT", "regime": "SIDEWAYS", "adx": 12.5,
+             "center": 100.0, "width_pct": 6.0, "step_price": 1.2,
+             "inside_pct": 6.0, "buy_levels": 3, "verdict": "ARMED-GRID"},
+            {"symbol": "YUSDT", "regime": "TRENDING_UP", "adx": 41.0,
+             "center": None, "width_pct": None, "step_price": None,
+             "inside_pct": None, "buy_levels": 0,
+             "verdict": "TRENDING-NOPE"}]
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "sub", "grid_scan_latest.csv")
+        gscan.write_csv(path, rows)
+        back = list(csv.DictReader(open(path, encoding="utf-8")))
+    assert back[0]["symbol"] == "XUSDT" and back[0]["verdict"] == "ARMED-GRID"
+    assert back[1]["center"] == "" and back[1]["verdict"] == "TRENDING-NOPE"
+
+
 def run_all():
     failures = 0
     skipped = 0
