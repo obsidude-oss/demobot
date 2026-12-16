@@ -283,6 +283,47 @@ Kill-switch mapping to governance: regime-flip -> `[MRFLIP-CLOSE]` (MR family),
 aggregate drawdown -> `FLEET_DD_KILL` (commander), fee floor -> `fee_gate_ok()`
 (admission criterion). Phases P2 (CARRY), P3 (GRID), P5 (testnet pilot) follow.
 
+## Quant analysis layer (market structure, delta, volume, sequence)
+
+`demobot/quant.py` is the quantitative signal layer feeding the live bots
+(config: `quant.toml` at the repo root — weights + thresholds, missing
+file/keys fall back to compiled defaults).
+
+- **Structure**: `swing_detection()` fractal pivots (k bars each side),
+  `label_swings()` HH/HL/LH/LL over the last 6 swings, `structure_trend()`
+  = UPTREND (HH after HL) / DOWNTREND (LL after LH) / RANGE.
+- **Delta**: `candle_delta_proxy()` is a PROXY ONLY (volume distributed by
+  where the bar closed — `v*(c-o)/(h-l)`).  The TRUE aggressor-side delta
+  is `fetch_agg_delta()` from Binance `/api/v3/aggTrades` (keyless):
+  `m=True` means the buyer is the taker (+qty), `m=False` seller-taker
+  (−qty), summed over the last N minutes in base units and USD.
+  `delta_confirmed(break, sign)` requires taker flow to agree with the
+  structure break.
+- **Volume**: `rel_volume()` = last bar vs mean of the previous 20 (the
+  bar excludes itself from its baseline); `obv()`/`obv_slope_sign()`
+  accumulation vs distribution; `volume_confirmed_move()` — a move is
+  meaningful only at relvol >= 1.5.
+- **Sequence**: `run_length()` consecutive same-sign closes;
+  `exhaustion()` = run >= 5 AND a volume spike (blowoff chase).
+- **Score**: `quant_score()` combines structure alignment (30) + delta
+  confirmed (25) + relvol >= 1.5 (20) + vol-normalized position-in-range
+  (15) + sequence health (10) into 0-100 with a full breakdown dict for
+  logging.
+
+**Integration hooks (additive — bot signatures and state untouched):**
+`scripts/grid_mr_runner.py` wraps its existing `GridBot.cycle()` call:
+GRID long fills inside a corridor require `quant_score >= grid_min_score`
+(55, fail-closed on score / fail-open on data errors), and MR entries at
+z <= -2 require a POSITIVE reversal-candle delta (buyers absorbing the
+dip).  `scripts/quant_scan.py` prints/saves a 10-symbol live table to
+`vault/trades/quant_scan_latest.csv`.
+
+**Honest limitations**: the candle delta is an approximation (the real
+tape is in `fetch_agg_delta`, which is still only the visible public
+trade feed); there is NO order-book depth input anywhere in this layer —
+spoofing, icebergs and wall games are invisible to it.  Structure,
+volume and delta are descriptive of the past, not predictive.
+
 ## Strategy glue
 
 `scan_once()` returns dicts like
