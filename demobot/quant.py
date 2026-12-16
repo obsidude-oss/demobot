@@ -87,3 +87,76 @@ def structure_trend(swing_labels: list[str]) -> str:
         if latest == "LL" and prior == "LH":
             return DOWNTREND
     return RANGE
+
+
+# --------------------------------------------------------------------------
+# 2) DELTA — candle proxy (approximation) + TRUE taker delta (aggTrades)
+# --------------------------------------------------------------------------
+def candle_delta_proxy(o: float, h: float, l: float, c: float,
+                       v: float) -> float:
+    """PROXY delta: volume * (close-open)/(high-low) — where in the bar the
+    volume probably sat.  Degenerate bar (h == l) or junk inputs -> 0.0.
+    This is NOT the true aggressor delta; use fetch_agg_delta() for that."""
+    try:
+        o, h, l, c, v = float(o), float(h), float(l), float(c), float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    if h <= l or v <= 0:
+        return 0.0
+    return v * (c - o) / (h - l)
+
+
+def fetch_agg_delta(symbol: str, minutes: int = 60, limit: int = 500,
+                    _get=_get) -> dict:
+    """TRUE aggressor-side delta from Binance /api/v3/aggTrades (keyless).
+
+    m=True  -> buyer is the taker  -> +qty (aggressive buying)
+    m=False -> seller is the taker -> -qty
+    Only trades inside the last `minutes` window (exchange ts T, ms) count.
+    Returns {"delta_base": qty_buys-qty_sells, "delta_usd": signed notional,
+    "trades": trades counted, "window_min": minutes}.
+    """
+    data = _get(f"{BINANCE}/api/v3/aggTrades",
+                {"symbol": symbol, "limit": limit})
+    cutoff_ms = (time.time() - minutes * 60.0) * 1000.0
+    base = usd = 0.0
+    n = 0
+    for t in data or []:
+        try:
+            ts = float(t.get("T", 0))
+            if ts < cutoff_ms:
+                continue
+            q, p = float(t["q"]), float(t["p"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        signed = q if t.get("m") else -q
+        base += signed
+        usd += signed * p
+        n += 1
+    return {"delta_base": base, "delta_usd": usd, "trades": n,
+            "window_min": int(minutes)}
+
+
+def fetch_ohlcv(symbol: str, interval: str = "1h", limit: int = 100,
+                _get=_get) -> list[dict]:
+    """Full OHLCV bars from Binance klines as dicts (t,o,h,l,c,v floats)."""
+    data = _get(f"{BINANCE}/api/v3/klines",
+                {"symbol": symbol, "interval": interval, "limit": limit})
+    return [{"t": float(k[0]), "o": float(k[1]), "h": float(k[2]),
+             "l": float(k[3]), "c": float(k[4]), "v": float(k[5])}
+            for k in data]
+
+
+def delta_confirmed(structure_break, delta_sign) -> bool:
+    """A structure break is CONFIRMED when the taker flow agrees:
+    break up   (+1) with positive delta, or
+    break down (-1) with negative delta.  Anything else (incl. unknowns)
+    is not confirmation."""
+    sign = delta_sign if isinstance(delta_sign, (int, float)) else 0
+    brk = (structure_break or "").strip().lower() \
+        if isinstance(structure_break, str) else structure_break
+    if brk in ("up", "+1", 1):
+        return sign > 0
+    if brk in ("down", "-1", -1):
+        return sign < 0
+    return False

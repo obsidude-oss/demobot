@@ -4361,6 +4361,104 @@ def test_quant_structure_trend_classifier():
     assert UPTREND != DOWNTREND and UPTREND != RANGE and DOWNTREND != RANGE
 
 
+# ======================================================================
+# quant.py — delta layer (candle proxy + TRUE aggTrades taker delta)
+# ======================================================================
+from demobot.quant import (candle_delta_proxy, delta_confirmed,  # noqa: E402
+                           fetch_agg_delta, fetch_ohlcv)
+import time as _qtime  # noqa: E402
+
+
+def test_quant_candle_delta_proxy_hand_computed():
+    # v=10, mid-body close: 10 * (105-100)/(110-90) = 2.5
+    assert abs(candle_delta_proxy(100, 110, 90, 105, 10) - 2.5) < 1e-12
+    # close at the high: half the range above the open -> +5 buying pressure
+    assert abs(candle_delta_proxy(100, 110, 90, 110, 10) - 5.0) < 1e-12
+    # close at the low: body fully bearish -> -5
+    assert abs(candle_delta_proxy(100, 110, 90, 90, 10) + 5.0) < 1e-12
+    # doji (h == l) guarded -> 0, never ZeroDivisionError
+    assert candle_delta_proxy(100, 100, 100, 100, 10) == 0.0
+    # junk inputs degrade to 0
+    assert candle_delta_proxy(None, 110, 90, 105, 10) == 0.0
+    assert candle_delta_proxy(100, 110, 90, 105, "x") == 0.0
+    # zero-volume bar contributes nothing
+    assert candle_delta_proxy(100, 110, 90, 105, 0) == 0.0
+
+
+def test_quant_fetch_agg_delta_canned_payload():
+    import time as _time
+    in_win = (_time.time() - 30 * 60) * 1000.0      # 30m ago: inside window
+    old = (_time.time() - 90 * 60) * 1000.0         # 90m ago: outside 60m
+    calls = []
+
+    def fake_get(url, params=None, **kw):
+        calls.append((url, dict(params or {})))
+        return [
+            {"q": "2", "p": "10", "T": in_win, "m": True},    # +2 base, +20 usd
+            {"q": "1", "p": "10", "T": in_win - 1000, "m": False},  # -1, -10
+            {"q": "5", "p": "20", "T": old, "m": True},        # older than 60m
+            {"q": "junk", "p": "x", "T": in_win, "m": True},   # skipped
+        ]
+
+    d = fetch_agg_delta("TESTUSDT", minutes=60, limit=500, _get=fake_get)
+    assert abs(d["delta_base"] - 1.0) < 1e-12        # 2 - 1, old trade excluded
+    assert abs(d["delta_usd"] - 10.0) < 1e-12        # 20 - 10
+    assert d["trades"] == 2 and d["window_min"] == 60
+    url, params = calls[0]
+    assert url.endswith("/api/v3/aggTrades")
+    assert params["symbol"] == "TESTUSDT" and params["limit"] == 500
+
+
+def test_quant_fetch_agg_delta_empty_and_seller_dominated():
+    def fake_get(url, params=None, **kw):
+        return []
+
+    assert fetch_agg_delta("XUSDT", _get=fake_get)["delta_base"] == 0.0
+
+    now_ms = (_qtime.time() - 10 * 60) * 1000.0
+
+    def sellers(url, params=None, **kw):
+        return [{"q": "3", "p": "5", "T": now_ms, "m": False},
+                {"q": "1", "p": "5", "T": now_ms, "m": True}]
+
+    d = fetch_agg_delta("XUSDT", _get=sellers)
+    assert abs(d["delta_base"] + 2.0) < 1e-12 and d["delta_usd"] < 0
+
+
+def test_quant_fetch_ohlcv_canned_klines_shape():
+    def fake_get(url, params=None, **kw):
+        assert url.endswith("/api/v3/klines")
+        return [[1_700_000_000_000, "100", "110", "90", "105", "42.5"],
+                [1_700_003_600_000, "105", "120", "104", "118", "10"]]
+
+    bars = fetch_ohlcv("TUSDT", interval="1h", limit=2, _get=fake_get)
+    assert len(bars) == 2
+    b = bars[0]
+    assert (b["o"], b["h"], b["l"], b["c"], b["v"]) == \
+        (100.0, 110.0, 90.0, 105.0, 42.5)
+    assert abs(candle_delta_proxy(b["o"], b["h"], b["l"], b["c"], b["v"])
+               - 42.5 * 5 / 20) < 1e-12
+
+
+def test_quant_delta_confirmed_directions():
+    # break up + buyer-taker dominance -> confirmed
+    assert delta_confirmed("up", 1) is True
+    assert delta_confirmed("UP", 2.5) is True
+    # break down + seller dominance -> confirmed
+    assert delta_confirmed("down", -1) is True
+    assert delta_confirmed("DOWN", -3) is True
+    # mismatched flow is NOT confirmation
+    assert delta_confirmed("up", -1) is False
+    assert delta_confirmed("down", 1) is False
+    # unknowns never confirm
+    assert delta_confirmed(None, 1) is False
+    assert delta_confirmed("up", 0) is False
+    assert delta_confirmed("sideways", 1) is False
+    assert delta_confirmed("", None) is False
+    # numeric break form accepted
+    assert delta_confirmed(1, 1) is True and delta_confirmed(-1, -1) is True
+
+
 def run_all():
     failures = 0
     skipped = 0
