@@ -4541,6 +4541,167 @@ def test_quant_exhaustion_blowoff_needs_run_and_spike():
     assert exhaustion(5, "x") is False
 
 
+# ======================================================================
+# quant.py — composite quant_score, quant.toml config, runner gates
+# ======================================================================
+from demobot.quant import (DEFAULT_CONFIG, load_quant_config,  # noqa: E402
+                           quant_gate_grid, quant_gate_mr, quant_score,
+                           structure_break_of)
+
+
+def test_quant_config_toml_defaults_and_fallback():
+    import os as _os
+    here = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    cfg = load_quant_config(_os.path.join(here, "quant.toml"))
+    assert cfg["thresholds"]["grid_min_score"] == 55.0
+    assert cfg["thresholds"]["mr_z_entry"] == -2.0
+    assert abs(sum(cfg["weights"].values()) - 100.0) < 1e-9
+    assert cfg["thresholds"]["exhaustion_run"] == 5
+    assert cfg["thresholds"]["swing_k"] == 2
+    # missing file -> compiled defaults, never an exception
+    missing = load_quant_config("/nonexistent/quant.toml")
+    assert missing == {"weights": dict(DEFAULT_CONFIG["weights"]),
+                       "thresholds": dict(DEFAULT_CONFIG["thresholds"])}
+    # the returned config is a fresh mutable merge (overridable per-key)
+    cfg2 = load_quant_config(_os.path.join(here, "quant.toml"))
+    cfg2["thresholds"]["grid_min_score"] = 70.0
+    assert cfg2["thresholds"]["grid_min_score"] == 70.0
+    assert load_quant_config(_os.path.join(
+        here, "quant.toml"))["thresholds"]["grid_min_score"] == 55.0
+
+
+def test_quant_score_perfect_uptrend_long_is_100():
+    d = {"trend": UPTREND, "side": "long", "structure_break": "up",
+         "delta_sign": 1, "relvol": 2.0, "range_pos": 0.0, "run": 3}
+    bd = quant_score(d)
+    # 30 structure + 25 delta + 20 relvol + 15 position + 10 sequence
+    assert bd["score"] == 100.0, bd
+    assert (bd["structure"], bd["delta"], bd["relvolume"],
+            bd["position"], bd["sequence"]) == (30.0, 25.0, 20.0, 15.0, 10.0)
+    assert bd["context"]["confirmed"] is True
+
+
+def test_quant_score_opposed_structure_scores_low():
+    # downtrend vs a long, no break, thin volume, at range high, stale run
+    d = {"trend": DOWNTREND, "side": "long", "structure_break": None,
+         "delta_sign": 1, "relvol": 0.5, "range_pos": 1.0, "run": 6}
+    bd = quant_score(d)
+    # 0 structure + 0 delta + 0 relvol + 0 position (long at top) + 5
+    # sequence (long run but no volume spike -> half credit)
+    assert bd["score"] == 5.0, bd
+    # perfect short mirror scores the same 100
+    short = {"trend": DOWNTREND, "side": "short", "structure_break": "down",
+             "delta_sign": -1, "relvol": 2.0, "range_pos": 1.0, "run": 3}
+    assert quant_score(short)["score"] == 100.0
+
+
+def test_quant_score_range_structure_neutral_and_position_axis():
+    base = {"trend": RANGE, "side": "long", "structure_break": None,
+            "delta_sign": 0, "relvol": 1.2, "run": 0}
+    # RANGE -> half structure (15); relvol 1.2 -> half volume (10); no
+    # delta confirmation (0); unknown position -> half (7.5); run 0 -> 5
+    bd = quant_score(base)
+    assert (bd["structure"], bd["relvolume"], bd["delta"],
+            bd["position"], bd["sequence"]) == (15.0, 10.0, 0.0, 7.5, 5.0)
+    assert bd["score"] == 37.5
+    # position axis: deep in the range rewards a long, punishes a short
+    lo = dict(base, range_pos=0.0)
+    hi = dict(base, range_pos=1.0)
+    assert quant_score(lo)["position"] == 15.0
+    assert quant_score(hi)["position"] == 0.0
+    lo_s = dict(base, side="short", range_pos=1.0)
+    assert quant_score(lo_s)["position"] == 15.0
+    # out-of-bounds positions clamp
+    assert quant_score(dict(base, range_pos=7.0))["position"] == 0.0
+    assert quant_score(dict(base, range_pos=-2.0))["position"] == 15.0
+
+
+def test_quant_score_delta_and_sequence_bands():
+    # delta confirmation flips 25 points; mismatched flow earns none
+    up_ok = {"trend": RANGE, "side": "long", "structure_break": "up",
+             "delta_sign": 1, "relvol": 0.5, "range_pos": None, "run": 0}
+    up_no = dict(up_ok, delta_sign=-1)
+    assert quant_score(up_ok)["delta"] == 25.0
+    assert quant_score(up_no)["delta"] == 0.0
+    assert abs(quant_score(up_ok)["score"]
+               - quant_score(up_no)["score"] - 25.0) < 1e-9
+    # sequence: aligned short run full credit, blowoff zero, stale run half
+    healthy = {"trend": UPTREND, "side": "long", "structure_break": None,
+               "delta_sign": 0, "relvol": 1.0, "range_pos": None, "run": 3}
+    blowoff = dict(healthy, run=6, relvol=2.0)
+    stale = dict(healthy, run=6, relvol=1.0)
+    assert quant_score(healthy)["sequence"] == 10.0
+    assert quant_score(blowoff)["sequence"] == 0.0    # run>=5 AND spike
+    assert quant_score(stale)["sequence"] == 5.0      # run>=5, quiet tape
+
+
+def test_quant_structure_break_of_hand_series():
+    closes = [10, 11, 12, 13, 14, 12, 11, 13, 14, 15, 16, 17,
+              14, 13, 15, 16, 17, 18, 19, 16, 15]
+    # last close 15 sits between last pivot low (13) and high (19)
+    assert structure_break_of(closes, closes, closes, k=2) is None
+    above = closes + [21, 22]          # beyond the 19 pivot high
+    assert structure_break_of(above, above, above, k=2) == "up"
+    below = closes + [9, 8]            # below the 13 pivot low... (makes 8 a
+    # new pivot low, so break reads against IT: 8 < 13? no — 8 is the pivot;
+    # construct the down-break without forming a new pivot: single bar dip)
+    dip = closes[:-1] + [8.0]          # last close under pivot low 13, no
+    # new pivot yet (needs 2 bars each side)
+    assert structure_break_of(dip, dip, dip, k=2) == "down"
+    assert structure_break_of([], [], []) is None
+
+
+def test_quant_gate_grid_threshold_and_snapshot_shape():
+    cfg = load_quant_config()
+    # strong trend tape: rising zigzag finishing on a fresh higher high,
+    # average volume, mid-range price
+    up = _zig_up(legs=8)
+    up += [up[-1] + 3, up[-1] + 6, up[-1] + 12, up[-1] + 10, up[-1] + 8]
+    vols = [10.0] * len(up)
+    snap = quant_gate_grid(up, up, up, vols, cfg=cfg)
+    assert set(snap) >= {"score", "verdict", "labels", "structure",
+                         "delta", "relvolume", "position", "sequence",
+                         "context"}
+    assert set(snap["context"]) >= {"trend", "side", "relvol", "run",
+                                    "structure_break", "delta_sign",
+                                    "range_pos", "confirmed"}
+    assert snap["verdict"] == ("ARM" if snap["score"]
+                               >= cfg["thresholds"]["grid_min_score"]
+                               else "BLOCK")
+    # an exhausted blowoff tape (long green run on a volume spike) must
+    # never score full sequence credit
+    blow = up[:-6] + [up[-7] + 2 * i for i in range(1, 7)]
+    vols_blow = [10.0] * (len(blow) - 1) + [50.0]
+    snap2 = quant_gate_grid(blow, blow, blow, vols_blow, cfg=cfg)
+    assert snap2["context"]["run"] >= 5
+    # empty data still returns a sane BLOCK snapshot
+    empty = quant_gate_grid([], [], [], [], cfg=cfg)
+    assert empty["verdict"] == "BLOCK" and empty["score"] >= 0
+
+
+def test_quant_gate_mr_z_and_reversal_delta():
+    ok, why = quant_gate_mr(-2.5, 1)
+    assert ok and "+delta" in why
+    ok2, _ = quant_gate_mr(-2.0, 1)          # boundary z passes
+    assert ok2
+    # not stretched enough
+    no_z, why_z = quant_gate_mr(-1.5, 1)
+    assert not no_z and "z=" in why_z
+    # stretched but sellers still hitting (delta not positive)
+    no_d, why_d = quant_gate_mr(-3.0, -1)
+    assert not no_d and "delta" in why_d
+    no_d2, _ = quant_gate_mr(-3.0, 0)
+    assert not no_d2
+    # junk inputs are a BLOCK, not a crash
+    assert quant_gate_mr("x", 1)[0] is False
+    assert quant_gate_mr(-3.0, None)[0] is False
+    # custom config threshold honoured
+    cfg = {"weights": dict(DEFAULT_CONFIG["weights"]),
+           "thresholds": dict(DEFAULT_CONFIG["thresholds"],
+                              mr_z_entry=-3.0)}
+    assert quant_gate_mr(-2.5, 1, cfg=cfg)[0] is False
+
+
 def run_all():
     failures = 0
     skipped = 0

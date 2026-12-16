@@ -262,3 +262,215 @@ def exhaustion(run_len: int, relvol: float, min_run: int = 5,
         return run_len >= min_run and float(relvol) >= spike
     except (TypeError, ValueError):
         return False
+
+
+# --------------------------------------------------------------------------
+# 5) QUANT SCORE — 0-100 composite; every sub-score is documented below
+# --------------------------------------------------------------------------
+DEFAULT_CONFIG = {
+    "weights": {              # max points per component (sum = 100)
+        "structure": 30.0,    # market-structure alignment with the side
+        "delta": 25.0,        # taker delta confirms the structure break
+        "relvolume": 20.0,    # last bar traded >= 1.5x its baseline
+        "position": 15.0,     # vol-normalized position-in-range edge
+        "sequence": 10.0,     # healthy (non-exhausted) close-run alignment
+    },
+    "thresholds": {
+        "grid_min_score": 55.0,   # GRID long fills inside corridor need >= this
+        "mr_z_entry": -2.0,       # MR stretch threshold (z <= -2)
+        "relvol_confirmed": 1.5,  # full relvolume points at >= 1.5x
+        "relvol_half": 1.0,       # half points at >= 1.0x (average tape)
+        "exhaustion_run": 5,      # close-run length that risks exhaustion
+        "vol_spike": 1.5,         # relvol that turns a run into a blowoff
+        "swing_k": 2,             # fractal bars each side for pivots
+        "relvol_lookback": 20,    # baseline bars for rel_volume
+        "range_lookback": 120,    # window for position-in-range
+    },
+}
+
+
+def load_quant_config(path: str | None = None) -> dict:
+    """Merge quant.toml over DEFAULT_CONFIG (missing file / bad TOML /
+    missing keys all fall back to the compiled defaults)."""
+    import tomllib
+
+    cfg = {"weights": dict(DEFAULT_CONFIG["weights"]),
+           "thresholds": dict(DEFAULT_CONFIG["thresholds"])}
+    if path is None:
+        path = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "quant.toml")
+    if not os.path.exists(path):
+        return cfg
+    try:
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        return cfg
+    for section in ("weights", "thresholds"):
+        for key, val in (raw.get(section) or {}).items():
+            if key in cfg[section] and isinstance(val, (int, float)) \
+                    and not isinstance(val, bool):
+                cfg[section][key] = val
+    return cfg
+
+
+def structure_break_of(closes: list[float], highs: list[float],
+                       lows: list[float], k: int = 2) -> str | None:
+    """'up' when the latest close stands ABOVE the last pivot high,
+    'down' when BELOW the last pivot low, else None (inside structure)."""
+    if not closes:
+        return None
+    sw = swing_detection(closes, highs, lows, k=k)
+    px = float(closes[-1])
+    if sw["pivot_highs"] and px > sw["pivot_highs"][-1][1]:
+        return "up"
+    if sw["pivot_lows"] and px < sw["pivot_lows"][-1][1]:
+        return "down"
+    return None
+
+
+def quant_score(d: dict, cfg: dict | None = None) -> dict:
+    """Composite 0-100 confluence score.  `d` (symbol dict) fields:
+
+      trend           UPTREND / DOWNTREND / RANGE   (structure_trend)
+      side            "long" or "short"             (what we want to do)
+      structure_break "up" / "down" / None          (structure_break_of)
+      delta_sign      +1 / -1 / 0                   (agg delta or proxy)
+      relvol          last-bar relative volume      (rel_volume)
+      range_pos       0..1 position in the range    (0 = range low)
+      run             trailing same-sign close run  (run_length)
+
+    Sub-scores (weights from quant.toml [weights], thresholds [thresholds]):
+      structure 30: 30 trend aligns with side; 15 RANGE (neutral for
+                    corridor trading); 0 trend opposes the side.
+      delta     25: 25 when delta_confirmed(break, sign), else 0.
+      relvolume 20: 20 at relvol >= 1.5; 10 at >= 1.0; else 0.
+      position  15: long -> 15*(1-range_pos) (lower in the range is better
+                    for a long); short -> 15*range_pos; unknown -> 7.5.
+      sequence  10: run==0 -> 5 (no information); 0<run<5 aligned -> 10;
+                    run>=5 WITH volume spike (blowoff) -> 0; run>=5
+                    without spike -> 5.
+    Returns the full breakdown dict (score + each component + context)
+    for logging.
+    """
+    cfg = cfg or load_quant_config()
+    w, th = cfg["weights"], cfg["thresholds"]
+    side = str(d.get("side") or "long").strip().lower()
+    trend = d.get("trend") or RANGE
+
+    aligned = ((trend == UPTREND and side == "long")
+               or (trend == DOWNTREND and side == "short"))
+    s_structure = w["structure"] * (1.0 if aligned
+                                    else 0.5 if trend == RANGE else 0.0)
+
+    confirmed = delta_confirmed(d.get("structure_break"), d.get("delta_sign"))
+    s_delta = w["delta"] if confirmed else 0.0
+
+    try:
+        rv = float(d.get("relvol") or 0.0)
+    except (TypeError, ValueError):
+        rv = 0.0
+    if rv >= th["relvol_confirmed"]:
+        s_relvol = w["relvolume"]
+    elif rv >= th["relvol_half"]:
+        s_relvol = w["relvolume"] / 2.0
+    else:
+        s_relvol = 0.0
+
+    pos = d.get("range_pos")
+    if pos is None:
+        s_pos = w["position"] / 2.0
+        pos_f = None
+    else:
+        try:
+            pos_f = max(0.0, min(1.0, float(pos)))
+        except (TypeError, ValueError):
+            pos_f = None
+            s_pos = w["position"] / 2.0
+        else:
+            s_pos = w["position"] * ((1.0 - pos_f) if side == "long"
+                                     else pos_f)
+
+    try:
+        run = int(d.get("run") or 0)
+    except (TypeError, ValueError):
+        run = 0
+    if run <= 0:
+        s_seq = w["sequence"] / 2.0
+    elif run < th["exhaustion_run"]:
+        s_seq = w["sequence"]
+    elif exhaustion(run, rv, th["exhaustion_run"], th["vol_spike"]):
+        s_seq = 0.0
+    else:
+        s_seq = w["sequence"] / 2.0
+
+    return {
+        "score": round(s_structure + s_delta + s_relvol + s_pos + s_seq, 1),
+        "structure": round(s_structure, 1),
+        "delta": round(s_delta, 1),
+        "relvolume": round(s_relvol, 1),
+        "position": round(s_pos, 1),
+        "sequence": round(s_seq, 1),
+        "context": {"trend": trend, "side": side, "relvol": round(rv, 3),
+                    "run": run, "structure_break": d.get("structure_break"),
+                    "delta_sign": d.get("delta_sign"),
+                    "range_pos": pos_f,
+                    "confirmed": confirmed},
+    }
+
+
+# --------------------------------------------------------------------------
+# 5b) BOT GATES — the hooks the runner wraps its cycle calls with
+# --------------------------------------------------------------------------
+def quant_gate_grid(closes: list[float], highs: list[float],
+                    lows: list[float], vols: list[float],
+                    cfg: dict | None = None, delta_sign: int | None = None,
+                    side: str = "long") -> dict:
+    """GRID admission snapshot: ARM only when quant_score >= grid_min_score
+    (default 55).  delta_sign falls back to the last candle's PROXY delta
+    when no aggTrades delta is supplied.  ADDITIVE: callers wrap their
+    existing cycle() call with this — signatures and state are untouched."""
+    cfg = cfg or load_quant_config()
+    th = cfg["thresholds"]
+    k = int(th["swing_k"])
+    labels = label_swings(closes, highs, lows, k=k)
+    trend = structure_trend(labels)
+    rv = rel_volume(vols, lookback=int(th["relvol_lookback"]))
+    run = run_length(candle_signs(closes))
+    brk = structure_break_of(closes, highs, lows, k=k)
+    if delta_sign is None and closes and vols:
+        o = float(closes[-2]) if len(closes) > 1 else float(closes[-1])
+        proxy = candle_delta_proxy(o, highs[-1], lows[-1], closes[-1],
+                                   vols[-1])
+        delta_sign = 1 if proxy > 0 else (-1 if proxy < 0 else 0)
+    win = closes[-int(th["range_lookback"]):]
+    lo, hi = (min(win), max(win)) if win else (0.0, 0.0)
+    pos = ((float(closes[-1]) - lo) / (hi - lo)) if hi > lo else None
+    bd = quant_score({"trend": trend, "side": side,
+                      "structure_break": brk, "delta_sign": delta_sign,
+                      "relvol": rv, "range_pos": pos, "run": run}, cfg)
+    bd["verdict"] = "ARM" if bd["score"] >= th["grid_min_score"] else "BLOCK"
+    bd["labels"] = labels
+    return bd
+
+
+def quant_gate_mr(z: float, delta_sign, cfg: dict | None = None
+                  ) -> tuple[bool, str]:
+    """MR admission at a stretched tape: z <= mr_z_entry (-2) AND the
+    reversal candle's delta is POSITIVE (buyers absorbing the dip — the
+    MR mirror of delta_confirmed).  Returns (allowed, reason)."""
+    cfg = cfg or load_quant_config()
+    th = cfg["thresholds"]
+    try:
+        zf = float(z)
+    except (TypeError, ValueError):
+        return False, "z unreadable"
+    if zf > th["mr_z_entry"]:
+        return False, f"z={zf:.2f} > {th['mr_z_entry']}"
+    try:
+        sign = int(delta_sign)
+    except (TypeError, ValueError):
+        return False, "delta unreadable"
+    if sign <= 0:
+        return False, "reversal candle delta not positive"
+    return True, f"z={zf:.2f} <= {th['mr_z_entry']} with +delta"

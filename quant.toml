@@ -1,0 +1,22 @@
+# quant.toml — quantitative signal-layer configuration (demobot/quant.py)
+# Weights are MAX POINTS per component of the 0-100 quant_score; thresholds
+# gate the runner hooks.  Missing keys / missing file fall back to the
+# compiled defaults in demobot.quant.DEFAULT_CONFIG.
+
+[weights]
+structure = 30.0     # market-structure alignment with the trade side
+delta = 25.0         # TRUE taker delta (aggTrades) confirms the break
+relvolume = 20.0     # last bar >= 1.5x its 20-bar baseline
+position = 15.0      # vol-normalized position-in-range edge
+sequence = 10.0      # healthy (non-exhausted) consecutive-close run
+
+[thresholds]
+grid_min_score = 55.0   # GRID long fills inside the corridor need score >= this
+mr_z_entry = -2.0       # MR entries only at z <= this...
+relvol_confirmed = 1.5  # ...with full relvolume points at >= 1.5x
+relvol_half = 1.0       # half points at >= 1.0x (average tape)
+exhaustion_run = 5      # close-run length that risks exhaustion
+vol_spike = 1.5         # relvol that turns a long run into a blowoff
+swing_k = 2             # fractal bars each side for pivot detection
+relvol_lookback = 20    # baseline window for rel_volume
+range_lookback = 120    # window for position-in-range
