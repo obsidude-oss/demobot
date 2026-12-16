@@ -4702,6 +4702,20 @@ def test_quant_gate_mr_z_and_reversal_delta():
     assert quant_gate_mr(-2.5, 1, cfg=cfg)[0] is False
 
 
+def test_quant_scan_script_shape_and_symbols():
+    import importlib.util as _ilu
+    import os as _os
+    here = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    spec = _ilu.spec_from_file_location(
+        "quant_scan", _os.path.join(here, "scripts", "quant_scan.py"))
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)     # import-only: main() is __main__-guarded
+    assert mod.SYMBOLS == ["STRK", "ALGO", "TRUMP", "ZEC", "ZRO",
+                           "NEAR", "ATOM", "ADA", "DOGE", "ETH"]
+    assert mod.COLS[0] == "ts" and mod.COLS[-1] == "verdict"
+    assert "quant_scan_latest.csv" in mod.CSV_PATH
+
+
 def run_all():
     failures = 0
     skipped = 0
