@@ -160,3 +160,105 @@ def delta_confirmed(structure_break, delta_sign) -> bool:
     if brk in ("down", "-1", -1):
         return sign < 0
     return False
+
+
+# --------------------------------------------------------------------------
+# 3) VOLUME — relative volume, OBV slope, volume-confirmed moves
+# --------------------------------------------------------------------------
+def rel_volume(vols: list[float], lookback: int = 20) -> float:
+    """Last bar's volume vs the MEAN of the `lookback` bars BEFORE it (the
+    last bar is excluded from its own baseline so a spike can't dilute
+    itself).  Returns 0.0 for thin/degenerate input."""
+    if len(vols) < 2:
+        return 0.0
+    baseline = vols[max(0, len(vols) - 1 - lookback):-1]
+    try:
+        mean = sum(float(x) for x in baseline) / len(baseline)
+    except (TypeError, ValueError):
+        return 0.0
+    if mean <= 0:
+        return 0.0
+    try:
+        return float(vols[-1]) / mean
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def obv(closes: list[float], vols: list[float]) -> list[float]:
+    """On-balance volume: add the bar's volume on an up close, subtract on a
+    down close, carry on a flat close.  Starts at 0."""
+    out = [0.0]
+    for i in range(1, min(len(closes), len(vols)) ):
+        prev, cur = float(closes[i - 1]), float(closes[i])
+        v = float(vols[i])
+        if cur > prev:
+            out.append(out[-1] + v)
+        elif cur < prev:
+            out.append(out[-1] - v)
+        else:
+            out.append(out[-1])
+    return out
+
+
+def obv_slope_sign(closes: list[float], vols: list[float],
+                   n: int = 5) -> int:
+    """Sign of the OBV move over the last n bars: +1 accumulating,
+    -1 distributing, 0 flat/undetermined (too little data)."""
+    series = obv(closes, vols)
+    if len(series) < n + 1:
+        return 0
+    delta = series[-1] - series[-1 - n]
+    return 1 if delta > 0 else (-1 if delta < 0 else 0)
+
+
+def volume_confirmed_move(move_pct: float, relvol: float,
+                          min_relvol: float = 1.5) -> bool:
+    """A price move is meaningful only when it happens on elevated volume:
+    relvol >= min_relvol (1.5x baseline) AND the move is non-zero."""
+    try:
+        moved = float(move_pct) != 0.0
+        rv = float(relvol)
+    except (TypeError, ValueError):
+        return False
+    return moved and rv >= min_relvol
+
+
+# --------------------------------------------------------------------------
+# 4) SEQUENCE — consecutive-close runs and blowoff exhaustion
+# --------------------------------------------------------------------------
+def candle_signs(closes: list[float]) -> list[int]:
+    """Sign of each close-to-close change: +1 / -1 / 0 (flat)."""
+    out = []
+    for prev, cur in zip(closes, closes[1:]):
+        try:
+            d = float(cur) - float(prev)
+        except (TypeError, ValueError):
+            out.append(0)
+            continue
+        out.append(1 if d > 0 else (-1 if d < 0 else 0))
+    return out
+
+
+def run_length(signs: list[int]) -> int:
+    """Consecutive same-sign closes ending at the latest bar (trailing run;
+    0 for an empty tape)."""
+    if not signs:
+        return 0
+    last = signs[-1]
+    n = 0
+    for s in reversed(signs):
+        if s == last:
+            n += 1
+        else:
+            break
+    return n
+
+
+def exhaustion(run_len: int, relvol: float, min_run: int = 5,
+               spike: float = 1.5) -> bool:
+    """Blowoff exhaustion: a long one-directional close run (>= min_run
+    bars) AND a volume spike (relvol >= spike) — the crowd is chasing."""
+    try:
+        return run_len >= min_run and float(relvol) >= spike
+    except (TypeError, ValueError):
+        return False

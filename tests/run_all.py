@@ -4459,6 +4459,88 @@ def test_quant_delta_confirmed_directions():
     assert delta_confirmed(1, 1) is True and delta_confirmed(-1, -1) is True
 
 
+# ======================================================================
+# quant.py — volume (relvol, OBV) + sequence (run length, exhaustion)
+# ======================================================================
+from demobot.quant import (candle_signs, exhaustion, obv,  # noqa: E402
+                           obv_slope_sign, rel_volume, run_length,
+                           volume_confirmed_move)
+
+
+def test_quant_rel_volume_hand_computed():
+    # flat 2.0 baseline, last bar 6.0 -> 3.0x (last bar excluded from baseline)
+    vols = [2.0] * 20 + [6.0]
+    assert abs(rel_volume(vols, lookback=20) - 3.0) < 1e-12
+    # steady tape -> exactly 1.0
+    assert abs(rel_volume([1.0] * 21, lookback=20) - 1.0) < 1e-12
+    # lookback caps the baseline window: only the 5 pre-last bars count
+    vols2 = [10.0] * 100 + [1.0] * 5 + [5.0]
+    assert abs(rel_volume(vols2, lookback=5) - 5.0) < 1e-12
+    # mixed baseline hand mean: [1,3] mean 2, last 5 -> 2.5
+    assert abs(rel_volume([1.0, 3.0, 5.0], lookback=20) - 2.5) < 1e-12
+    # degenerate inputs -> 0.0
+    assert rel_volume([4.0]) == 0.0
+    assert rel_volume([]) == 0.0
+    assert rel_volume([0.0, 0.0, 5.0], lookback=2) == 0.0   # zero baseline
+
+
+def test_quant_obv_series_and_slope_sign():
+    closes = [100, 101, 102, 101, 100, 101, 102, 103, 104, 105]
+    vols = [1.0] * 10
+    series = obv(closes, vols)
+    # hand: +1+1-1-1+1+1+1+1+1 = +5 cumulative by the end
+    assert abs(series[-1] - 5.0) < 1e-12
+    assert series[0] == 0.0
+    # flat close carries the running total unchanged
+    assert obv([100, 100, 100], [3.0, 7.0, 5.0]) == [0.0, 0.0, 0.0]
+    # rising tape -> OBV accumulates (+1); falling -> distributes (-1)
+    assert obv_slope_sign([100, 101, 102, 103, 104, 105, 106],
+                          [1.0] * 7, n=5) == 1
+    assert obv_slope_sign([106, 105, 104, 103, 102, 101, 100],
+                          [1.0] * 7, n=5) == -1
+    # too little data -> 0, never an IndexError
+    assert obv_slope_sign([100, 101], [1.0, 1.0], n=5) == 0
+
+
+def test_quant_volume_confirmed_move_threshold():
+    # meaningful move needs BOTH: actual move and >=1.5x relative volume
+    assert volume_confirmed_move(2.0, 1.5) is True      # boundary passes
+    assert volume_confirmed_move(-3.0, 2.0) is True     # down moves count too
+    assert volume_confirmed_move(2.0, 1.49) is False    # thin volume
+    assert volume_confirmed_move(0.0, 5.0) is False     # no move, no story
+    assert volume_confirmed_move("x", 2.0) is False
+    assert volume_confirmed_move(1.0, None) is False
+    # custom threshold respected
+    assert volume_confirmed_move(1.0, 1.2, min_relvol=1.0) is True
+
+
+def test_quant_run_length_consecutive_closes():
+    assert candle_signs([100, 102, 101, 101, 103, 102]) == [1, -1, 0, 1, -1]
+    # trailing run of the last sign
+    assert run_length([1, 1, -1, -1, -1]) == 3
+    assert run_length([1, 1, 1, -1]) == 1
+    assert run_length([0, 0, 0]) == 3            # flat is its own sign
+    assert run_length([]) == 0
+    # five green closes in a row on a ramp
+    ramp = [100 + 2 * i for i in range(6)]
+    assert run_length(candle_signs(ramp)) == 5
+
+
+def test_quant_exhaustion_blowoff_needs_run_and_spike():
+    # 5-bar run + 2x volume spike -> blowoff
+    assert exhaustion(5, 2.0) is True
+    assert exhaustion(7, 1.5) is True            # boundary spike passes
+    # long run on quiet volume is NOT a blowoff
+    assert exhaustion(9, 1.2) is False
+    # volume spike on a fresh 2-bar run is NOT exhaustion
+    assert exhaustion(2, 3.0) is False
+    # custom thresholds
+    assert exhaustion(3, 1.1, min_run=3, spike=1.0) is True
+    # junk inputs degrade to False
+    assert exhaustion(None, 2.0) is False
+    assert exhaustion(5, "x") is False
+
+
 def run_all():
     failures = 0
     skipped = 0
