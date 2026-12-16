@@ -324,6 +324,48 @@ trade feed); there is NO order-book depth input anywhere in this layer —
 spoofing, icebergs and wall games are invisible to it.  Structure,
 volume and delta are descriptive of the past, not predictive.
 
+## Hawkes endogeneity layer (self-exciting point-process regime)
+
+`demobot/hawkes.py` fits a univariate exponential-kernel Hawkes process
+(λ(t) = mu + Σ α·e^(−β(t−tᵢ)), Ogata 1988 recursive log-likelihood, O(n))
+to the trade-event tape and reads the BRANCHING RATIO n = α/β — the share
+of trades that are offspring of earlier trades — as a regime dimension:
+
+| n = α/β | regime | meaning |
+|---|---|---|
+| < 0.30 | EXOGENOUS | mostly Poisson — mean-reversion friendly |
+| 0.30–0.60 | MIXED | both flows present |
+| 0.60–0.85 | CASCADE | trade cascades dominate — MR must sleep |
+| > 0.85 | CRITICAL | near self-sustaining — step aside entirely |
+
+- **MLE**: `fit_mle()` — hand-rolled Nelder-Mead (no scipy) on the
+  stationarity-boxed transform mu = e^u, α = β·sigmoid(v)·0.999, β = e^w;
+  moment-matching init; graceful `(None, reason)` for short (<100 events)
+  or degenerate series.
+- **Simulator**: `simulate_hawkes()` — Ogata thinning, seeded/deterministic;
+  feeds the tests now and Monte-Carlo sizing later.
+- **Feed**: `fetch_trade_events()` — paginated aggTrades timestamps
+  (id-paged, ~2000-event cap).  `scripts/hawkes_scan.py` prints/saves the
+  8-symbol table (ZRO STRK ALGO TRUMP ZEC NEAR ATOM ETH) to
+  `vault/trades/hawkes_scan_latest.csv`.
+- **Fleet hook**: `demobot/fleet_hook_hawkes.py` `endogeneity_verdict()`
+  reads that CSV; `grid_mr_runner` skips MR entries for the cycle and logs
+  `[HAWKES-OVERRIDE]` when any scanned symbol is CASCADE/CRITICAL
+  (fail-open: missing CSV -> MR stays active).
+
+**Honest limitations**: (1) the ~2000-event aggTrades cap means liquid
+symbols are fitted on "the last few minutes of tape", not the full 120m
+window — mu and the branching ratio are biased when the true trade count
+exceeds the cap (fits below 100 events are refused); (2) exponential
+kernel ONLY — no power-law/double-exponential kernels, so long-memory
+excitation is under-fit; (3) `multivariate_branching()` is an APPROXIMATE
+cross-excitation matrix from decay-weighted binned lagged count
+residuals (same-bucket co-movement dominates; direction comes from the
+lag>=1 terms) — NOT multivariate MLE, read as a directional proxy;
+(4) the MLE is unprofiled and not robust to stale windows — a burst that
+ended an hour ago still sits in the likelihood; re-fit often, never trade
+a single stale fit.
+
 ## Strategy glue
 
 `scan_once()` returns dicts like
