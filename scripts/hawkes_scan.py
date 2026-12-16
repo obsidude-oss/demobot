@@ -38,9 +38,12 @@ def build_row(sym: str, events: list, ts: str, minutes: int = 120) -> dict:
     if len(events) < MIN_EVENTS:
         row["mr_override"] = "active (no fit: <100 events, cap-biased)"
         return row
-    T = events[-1] - events[0]
+    # normalise to [0, T]: fit_mle works on the event window, not epoch time
+    t0 = events[0]
+    rel = [e - t0 for e in events]
+    T = rel[-1]                                   # last event time - first
     row["T_min"] = round(T / 60.0, 2)
-    (params, reason) = fit_mle(events, T)
+    (params, reason) = fit_mle(rel, T)
     if params is None:
         row["endogeneity"] = f"NO-FIT ({reason})"
         return row

@@ -5068,6 +5068,13 @@ def test_hawkes_build_row_offline():
     assert row2["mr_override"] in ("sleep", "active")
     assert 0.0 <= row2["branching_ratio"] <= 1.0
     assert row2["T_min"] > 0
+    # epoch-second timestamps (absolute) must normalise to the same fit —
+    # regression: fit_mle works on [0, T], not on wall-clock epoch time
+    import time as _time
+    shift = _time.time()
+    row3 = mod.build_row("ETH", [e + shift for e in evs], "t")
+    assert row3["endogeneity"] == row2["endogeneity"], (row2, row3)
+    assert abs(row3["branching_ratio"] - row2["branching_ratio"]) < 1e-9
 
 
 def test_hawkes_scan_script_shape_and_symbols():
