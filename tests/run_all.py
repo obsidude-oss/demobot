@@ -4272,6 +4272,95 @@ def test_audit_run_audit_exit_codes_end_to_end():
     assert by_name["trade-ledger"].ok is True
 
 
+# ======================================================================
+# quant.py — market-structure engine (fractal swings, HH/HL/LH/LL, trend)
+# ======================================================================
+from demobot.quant import (RANGE, DOWNTREND, UPTREND, label_swings,
+                           structure_trend, swing_detection)
+
+
+def _zig_up(start=100.0, legs=6, leg=5):
+    """Rising zigzag: up-legs step +3, down-legs step -2 -> rising peaks/troughs."""
+    closes, px, up = [start], start, True
+    for _ in range(legs):
+        for _ in range(leg):
+            px += 3.0 if up else -2.0
+            closes.append(px)
+        up = not up
+    return closes
+
+
+def _zig_down(start=100.0, legs=6, leg=5):
+    """Falling zigzag: down-legs step -3, up-legs step +2 -> falling swings."""
+    closes, px, dn = [start], start, True
+    for _ in range(legs):
+        for _ in range(leg):
+            px += -3.0 if dn else 2.0
+            closes.append(px)
+        dn = not dn
+    return closes
+
+
+def test_quant_swing_detection_hand_series():
+    closes = [10, 11, 12, 13, 14, 12, 11, 13, 14, 15, 16, 17,
+              14, 13, 15, 16, 17, 18, 19, 16, 15]
+    sw = swing_detection(closes, closes, closes, k=2)
+    assert sw["pivot_highs"] == [(4, 14.0), (11, 17.0), (18, 19.0)]
+    assert sw["pivot_lows"] == [(6, 11.0), (13, 13.0)]
+    # k=1 sees strictly more (smaller) pivots on the same tape
+    sw1 = swing_detection(closes, closes, closes, k=1)
+    assert len(sw1["pivot_highs"]) >= len(sw["pivot_highs"])
+    assert len(sw1["pivot_lows"]) >= len(sw["pivot_lows"])
+
+
+def test_quant_swing_detection_strict_and_edge_guards():
+    # equal neighbours are NOT strict fractal pivots: 3 is never > 3
+    flat_top = [1, 3, 3, 3, 1]
+    assert swing_detection(flat_top, flat_top, flat_top, k=1)["pivot_highs"] == []
+    # asymmetric single-bar pivot with k=1
+    spike = [1, 4, 2]
+    assert swing_detection(spike, spike, spike, k=1)["pivot_highs"] == [(1, 4.0)]
+    # k must be positive
+    try:
+        swing_detection(spike, spike, spike, k=0)
+        raise RuntimeError("expected ValueError")
+    except ValueError:
+        pass
+
+
+def test_quant_swing_labels_rising_and_falling_zigzags():
+    up = _zig_up()
+    # finish on a fresh higher high (pivot needs k=2 bars after it)
+    up += [up[-1] + 3, up[-1] + 6, up[-1] + 12, up[-1] + 10, up[-1] + 8]
+    labels = label_swings(up, up, up, k=2)
+    assert labels == ["HH", "HL", "HH", "HL", "HH"], labels
+    assert structure_trend(labels) == UPTREND
+
+    dn = _zig_down()
+    dn += [dn[-1] - 3, dn[-1] - 6, dn[-1] - 12, dn[-1] - 10, dn[-1] - 8]
+    labels_dn = label_swings(dn, dn, dn, k=2)
+    assert labels_dn == ["LL", "LH", "LL", "LH", "LL"], labels_dn
+    assert structure_trend(labels_dn) == DOWNTREND
+
+    # last_n caps the label window
+    assert len(label_swings(up, up, up, k=2, last_n=3)) == 3
+
+
+def test_quant_structure_trend_classifier():
+    # labels are chronological: latest == last element
+    assert structure_trend(["HL", "HH"]) == UPTREND
+    assert structure_trend(["HH", "HL", "HH"]) == UPTREND
+    assert structure_trend(["LH", "LL"]) == DOWNTREND
+    assert structure_trend(["HL", "LH", "LL"]) == DOWNTREND
+    # right labels, wrong order -> RANGE
+    assert structure_trend(["HH", "HL"]) == RANGE
+    assert structure_trend(["LL", "LH"]) == RANGE
+    assert structure_trend(["HH", "LH"]) == RANGE
+    assert structure_trend(["HL"]) == RANGE
+    assert structure_trend([]) == RANGE
+    assert UPTREND != DOWNTREND and UPTREND != RANGE and DOWNTREND != RANGE
+
+
 def run_all():
     failures = 0
     skipped = 0
