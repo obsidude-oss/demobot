@@ -68,6 +68,19 @@ def run_mr():
     import csv as _csv
     rows=list(_csv.DictReader(open(csv)))
     armed=[r for r in rows if r["verdict"]=="ARMED-LONG"][:5]
+    # ADDITIVE hawkes gate: CASCADE/CRITICAL endogeneity on any scanned
+    # symbol -> MR entries sleep this cycle.  Fail-OPEN (scan missing or
+    # unreadable -> active); never blocks the runner itself.
+    try:
+        import demobot.fleet_hook_hawkes as hawkes_hook
+        hv=hawkes_hook.endogeneity_verdict()
+        if hv["mr_override"]=="sleep":
+            log(f"[HAWKES-OVERRIDE] MR entries skipped this cycle: regime={hv['regime']} contagion_leader={hv['contagion_leader']} rows={hv['rows']}")
+            return
+        if hv["regime"]!="UNKNOWN":
+            log(f"[HAWKES] endogeneity regime={hv['regime']} leader={hv['contagion_leader']}: MR entries active")
+    except Exception as e:
+        log(f"[HAWKES-OVERRIDE] unavailable ({e!r}); proceeding fail-open")
     for r in armed:
         sym=r["symbol"]
         try: z=float(r["z"])
