@@ -4716,6 +4716,375 @@ def test_quant_scan_script_shape_and_symbols():
     assert "quant_scan_latest.csv" in mod.CSV_PATH
 
 
+# --------------------------------------------------------------------------
+# Hawkes endogeneity layer (demobot/hawkes.py, fleet_hook_hawkes, scan)
+# --------------------------------------------------------------------------
+def test_hawkes_intensity_at_hand_computed():
+    from demobot.hawkes import intensity_at
+    ev = [1.0, 2.0]
+    # lambda(2.5) = 1 + 0.5*e^{-2*(2.5-1)} + 0.5*e^{-2*(2.5-2)}
+    expect = 1.0 + 0.5 * math.exp(-3.0) + 0.5 * math.exp(-1.0)
+    assert abs(intensity_at(ev, 2.5, 1.0, 0.5, 2.0) - expect) < 1e-12
+    # empty history -> just the background rate
+    assert intensity_at([], 5.0, 1.0, 0.5, 2.0) == 1.0
+    # unsorted input tolerated
+    assert abs(intensity_at([2.0, 1.0], 2.5, 1.0, 0.5, 2.0) - expect) < 1e-12
+
+
+def test_hawkes_intensity_excludes_future_events():
+    from demobot.hawkes import intensity_at
+    # event at t=3.0 must not excite t=2.5 (causality)
+    a = intensity_at([1.0], 2.5, 1.0, 0.5, 2.0)
+    b = intensity_at([1.0, 3.0], 2.5, 1.0, 0.5, 2.0)
+    assert abs(a - b) < 1e-15 and a > 1.0
+    # bad params -> 0.0, not a crash
+    assert intensity_at([1.0], 2.5, 0.0, 0.5, 2.0) == 0.0
+    assert intensity_at([1.0], 2.5, 1.0, -0.5, 2.0) == 0.0
+
+
+def test_hawkes_loglik_matches_naive_sum():
+    from demobot.hawkes import intensity_at, log_likelihood, simulate_hawkes
+    evs = simulate_hawkes(1.0, 0.5, 2.0, 100, seed=3)
+    T, mu, alpha, beta = 100.0, 1.0, 0.5, 2.0
+    ll_rec = log_likelihood(evs, T, mu, alpha, beta)
+    ll_naive = (-mu * T
+                + sum(math.log(intensity_at(evs, t, mu, alpha, beta))
+                      for t in evs)
+                - (alpha / beta) * sum(1 - math.exp(-beta * (T - t))
+                                       for t in evs))
+    assert ll_rec is not None
+    assert abs(ll_rec - ll_naive) < 1e-8, (ll_rec, ll_naive)
+
+
+def test_hawkes_loglik_poisson_limit():
+    from demobot.hawkes import log_likelihood
+    evs = [10.0, 20.0, 40.0]
+    T = 50.0
+    # alpha = 0 -> plain Poisson process LL: n*log(mu) - mu*T
+    ll = log_likelihood(evs, T, 0.7, 0.0, 2.0)
+    assert abs(ll - (3 * math.log(0.7) - 0.7 * 50.0)) < 1e-12
+    # invalid inputs -> None
+    assert log_likelihood([], 50.0, 1.0, 0.1, 1.0) is None
+    assert log_likelihood(evs, 0.0, 1.0, 0.1, 1.0) is None
+    assert log_likelihood(evs, 50.0, -1.0, 0.1, 1.0) is None
+
+
+def test_hawkes_loglik_monotone_toward_true_params():
+    from demobot.hawkes import log_likelihood, simulate_hawkes
+    mu_t, alpha_t, beta_t, T = 2.0, 1.0, 2.5, 200.0
+    evs = simulate_hawkes(mu_t, alpha_t, beta_t, T, seed=5)
+    # walking alpha UP from near-zero toward the true value must raise LL
+    # (each step closer to the generating process)
+    ll0 = log_likelihood(evs, T, mu_t, 0.2 * alpha_t, beta_t)
+    ll1 = log_likelihood(evs, T, mu_t, 0.4 * alpha_t, beta_t)
+    ll2 = log_likelihood(evs, T, mu_t, 0.6 * alpha_t, beta_t)
+    ll3 = log_likelihood(evs, T, mu_t, 0.8 * alpha_t, beta_t)
+    assert ll0 < ll1 < ll2 < ll3, (ll0, ll1, ll2, ll3)
+    # and the true direction beats the exogenous extreme
+    assert log_likelihood(evs, T, mu_t, alpha_t, beta_t) > ll0
+    # same for beta walked toward truth from a too-slow decay
+    b0 = log_likelihood(evs, T, mu_t, alpha_t, 1.0)
+    b1 = log_likelihood(evs, T, mu_t, alpha_t, 1.5)
+    b2 = log_likelihood(evs, T, mu_t, alpha_t, 2.0)
+    assert b0 < b1 < b2, (b0, b1, b2)
+
+
+def test_hawkes_fit_recovers_synthetic_params():
+    from demobot.hawkes import fit_mle, simulate_hawkes
+    mu_t, alpha_t, beta_t, T = 1.2, 0.9, 1.8, 600.0   # branching n = 0.5
+    evs = simulate_hawkes(mu_t, alpha_t, beta_t, T, seed=7)
+    assert len(evs) >= 100
+    (params, reason) = fit_mle(evs, T, min_events=50)
+    assert params is not None, reason
+    mu, alpha, beta, ll = params
+    assert math.isfinite(ll) and ll > 0 or ll < 0      # finite, any sign
+    assert 0.5 * mu_t <= mu <= 2.0 * mu_t, mu
+    assert alpha > 0 and beta > alpha                  # stationarity box
+    n = alpha / beta
+    assert abs(n - 0.5) <= 0.2, n                      # loose tolerance
+    assert 0.5 * beta_t <= beta <= 3.0 * beta_t, beta
+
+
+def test_hawkes_fit_deterministic_and_stationary():
+    from demobot.hawkes import fit_mle, simulate_hawkes
+    evs = simulate_hawkes(2.0, 1.0, 2.5, 300, seed=11)
+    (p1, _) = fit_mle(evs, 300.0, min_events=50)
+    (p2, _) = fit_mle(evs, 300.0, min_events=50)
+    assert p1 == p2
+    mu, alpha, beta, _ = p1
+    assert mu > 0 and 0 < alpha < beta
+
+
+def test_hawkes_fit_short_series_none_with_reason():
+    from demobot.hawkes import MIN_EVENTS, fit_mle, simulate_hawkes
+    evs = simulate_hawkes(2.0, 1.0, 2.5, 30, seed=2)[:20]
+    (params, reason) = fit_mle(evs, 30.0)
+    assert params is None
+    assert isinstance(reason, str) and reason
+    assert "too few events" in reason
+    # threshold is the documented MIN_EVENTS = 100
+    assert MIN_EVENTS == 100
+
+
+def test_hawkes_fit_degenerate_series_none():
+    from demobot.hawkes import fit_mle
+    (params, reason) = fit_mle([5.0] * 150, 100.0)     # zero time span
+    assert params is None and "degenerate" in reason
+    (params2, reason2) = fit_mle([], 100.0)
+    assert params2 is None and reason2
+    (params3, reason3) = fit_mle(list(range(150)), 0.0)
+    assert params3 is None and "T" in reason3
+
+
+def test_hawkes_branching_ratio_function():
+    from demobot.hawkes import branching_ratio
+    assert abs(branching_ratio(0.5, 1.0) - 0.5) < 1e-15
+    assert branching_ratio(0.5, 0.0) is None           # beta must be > 0
+    assert branching_ratio(None, 1.0) is None
+    assert branching_ratio("x", 1.0) is None
+    assert branching_ratio(-0.1, 1.0) is None
+
+
+def test_hawkes_classify_boundaries_exact():
+    from demobot.hawkes import (CASCADE, CRITICAL, EXOGENOUS, MIXED,
+                                classify_endogeneity)
+    assert classify_endogeneity(0.0) == EXOGENOUS
+    assert classify_endogeneity(0.2999) == EXOGENOUS
+    assert classify_endogeneity(0.3) == MIXED          # 0.3-0.6 MIXED
+    assert classify_endogeneity(0.5999) == MIXED
+    assert classify_endogeneity(0.6) == CASCADE        # 0.6-0.85 CASCADE
+    assert classify_endogeneity(0.85) == CASCADE       # >0.85 CRITICAL
+    assert classify_endogeneity(0.8501) == CRITICAL
+    assert classify_endogeneity(1.2) == CRITICAL
+
+
+def test_hawkes_classify_garbage():
+    from demobot.hawkes import classify_endogeneity
+    assert classify_endogeneity(None) is None
+    assert classify_endogeneity(-0.1) is None
+    assert classify_endogeneity("x") is None
+    assert classify_endogeneity(float("nan")) is None
+
+
+def test_hawkes_simulate_deterministic():
+    from demobot.hawkes import simulate_hawkes
+    a = simulate_hawkes(1.5, 0.75, 1.5, 120, seed=42)
+    b = simulate_hawkes(1.5, 0.75, 1.5, 120, seed=42)
+    c = simulate_hawkes(1.5, 0.75, 1.5, 120, seed=43)
+    assert a == b and a != c and len(a) > 50
+
+
+def test_hawkes_simulate_poisson_baseline_count():
+    from demobot.hawkes import simulate_hawkes
+    # branching ~ 0 (alpha tiny) -> plain Poisson with rate ~ mu
+    evs = simulate_hawkes(5.0, 1e-9, 2.0, 120, seed=1)
+    expect = 5.0 * 120                                  # 600 events
+    assert abs(len(evs) - expect) < 0.35 * expect, len(evs)
+
+
+def test_hawkes_simulate_n05_doubles_count():
+    from demobot.hawkes import simulate_hawkes
+    # stationary mean rate = mu/(1-n): n=0.5 should roughly double n=0
+    base = len(simulate_hawkes(5.0, 1e-9, 2.0, 120, seed=1))
+    exc = len(simulate_hawkes(5.0, 1.0, 2.0, 120, seed=1))   # n = 0.5
+    ratio = exc / base
+    assert 1.5 <= ratio <= 2.8, ratio                   # loose statistical tol
+
+
+def test_hawkes_simulate_bad_params_empty():
+    from demobot.hawkes import simulate_hawkes
+    assert simulate_hawkes(0.0, 0.5, 1.0, 100) == []    # dead background
+    assert simulate_hawkes(1.0, 0.0, 1.0, 100) == []    # alpha <= 0 refused
+    assert simulate_hawkes(1.0, 1.5, 1.0, 100) == []    # alpha >= beta: 
+    assert simulate_hawkes(1.0, 0.5, 1.0, 0) == []      # non-stationary box
+    assert simulate_hawkes(1.0, 0.5, 1.0, -5) == []
+
+
+def test_hawkes_simulate_sorted_in_window():
+    from demobot.hawkes import simulate_hawkes
+    evs = simulate_hawkes(3.0, 1.5, 3.0, 90, seed=9)
+    assert evs == sorted(evs)
+    assert all(0.0 <= e < 90.0 for e in evs)
+    assert len(set(evs)) == len(evs)
+
+
+class _FakeGet:
+    """Canned aggTrades endpoint: page1 (recent) + page2 (fromId, older)."""
+    def __init__(self, now_ms):
+        self.now_ms = now_ms
+        self.calls = []
+
+    def __call__(self, url, params=None, timeout=10.0):
+        self.calls.append(dict(params or {}))
+        if "fromId" not in (params or {}):
+            return [{"a": 2000 + i, "p": "1.0", "q": "1.0",
+                     "T": self.now_ms - 60_000 * (60 - i), "m": True}
+                    for i in range(60)]                 # now-60m..now-1m
+        return [{"a": 1000 + i, "p": "1.0", "q": "1.0",
+                 "T": self.now_ms - 8_000_000 - 1000 * i, "m": False}
+                for i in range(60)]                     # ~133min ago, too old
+
+
+def test_hawkes_fetch_events_window_and_seconds():
+    from demobot.hawkes import fetch_trade_events
+    import time as _time
+    now_ms = _time.time() * 1000.0
+    fake = _FakeGet(now_ms)
+    evs = fetch_trade_events("TESTUSDT", minutes=120, _get=fake)
+    assert evs and evs == sorted(evs)
+    assert all(0 < e < now_ms / 1000.0 + 1 for e in evs)
+    assert all(isinstance(e, float) for e in evs)
+    # 60 fresh + 60 old (older than the 120m cutoff -> filtered)
+    assert len(evs) == 60, len(evs)
+    # paginated: second call must carry fromId
+    assert any("fromId" in c for c in fake.calls[1:])
+
+
+def test_hawkes_fetch_events_cap_keeps_latest():
+    from demobot.hawkes import fetch_trade_events
+    import time as _time
+    now_ms = _time.time() * 1000.0
+    fake = _FakeGet(now_ms)
+    evs = fetch_trade_events("TESTUSDT", minutes=600, cap=10, _get=fake)
+    assert len(evs) <= 10
+    # the kept events must be the LATEST ones (cap keeps the recent tail)
+    all_evs = fetch_trade_events("TESTUSDT", minutes=600, _get=fake)
+    assert evs == all_evs[-10:]
+
+
+def test_hawkes_multivariate_driver_direction():
+    from demobot.hawkes import multivariate_branching
+    rng = random.Random(11)
+    T, buckets = 600.0, 100
+    X = []
+    t = 0.0
+    while True:
+        t += rng.expovariate(2.0)
+        if t >= T:
+            break
+        X.append(t)
+    # Y = 80% of X shifted +8s (> bucket dt=6s: lands in the next bucket)
+    # + its own 300-event background
+    Y = sorted([x + 8.0 for x in X if rng.random() < 0.8]
+               + [rng.uniform(0, T) for _ in range(300)])
+    res = multivariate_branching({"X": X, "Y": Y}, buckets=buckets, max_lag=5)
+    assert res is not None
+    assert res["A"]["Y"]["X"] > res["A"]["X"]["Y"]      # direction recovered
+    assert res["contagion"]["Y"] > res["contagion"]["X"]
+    assert res["driver"] == "X" and res["follower"] == "Y"
+
+
+def test_hawkes_multivariate_independent_flat():
+    from demobot.hawkes import multivariate_branching
+    rng = random.Random(13)
+    P = sorted(rng.uniform(0, 600) for _ in range(1200))
+    Q = sorted(rng.uniform(0, 600) for _ in range(1200))
+    res = multivariate_branching({"P": P, "Q": Q}, buckets=100)
+    assert res is not None
+    assert res["A"]["P"]["Q"] < 0.3 and res["A"]["Q"]["P"] < 0.3
+    assert res["contagion"]["P"] < 0.3 and res["contagion"]["Q"] < 0.3
+
+
+def test_hawkes_multivariate_degenerate_none():
+    from demobot.hawkes import multivariate_branching
+    assert multivariate_branching({}) is None
+    assert multivariate_branching({"A": [1.0, 2.0]}) is None
+    assert multivariate_branching({"A": [1.0], "B": [2.0]}) is None  # <20 ev
+    # events outside the common window are simply binned away, no crash
+    res = multivariate_branching({"A": [float("nan")] * 50,
+                                  "B": [1.0] * 50}, min_events=5)
+    assert res is None or isinstance(res, dict)
+
+
+def test_hawkes_verdict_canned_csv_cascade_sleep():
+    from demobot.fleet_hook_hawkes import endogeneity_verdict
+    import tempfile, os as _os
+    fd, path = tempfile.mkstemp(suffix=".csv")
+    with _os.fdopen(fd, "w") as f:
+        f.write("ts,symbol,n_events,window_min,T_min,mu,alpha,beta,"
+                "branching_ratio,endogeneity,mr_override\n")
+        f.write("t,ETH,900,120,119,0.1,0.4,1.0,0.40,MIXED,active\n")
+        f.write("t,ZRO,300,120,118,0.2,0.9,1.0,0.90,CRITICAL,sleep\n")
+        f.write("t,ATOM,700,120,119,0.1,0.3,1.0,0.30,MIXED,active\n")
+    try:
+        v = endogeneity_verdict(path)
+        assert v["regime"] == "CRITICAL"                # most severe wins
+        assert v["mr_override"] == "sleep"
+        assert v["contagion_leader"] == "ZRO"           # max branching
+        assert v["rows"] == 3
+    finally:
+        _os.unlink(path)
+
+
+def test_hawkes_verdict_canned_csv_active_and_failopen():
+    from demobot.fleet_hook_hawkes import endogeneity_verdict
+    import tempfile, os as _os
+    fd, path = tempfile.mkstemp(suffix=".csv")
+    with _os.fdopen(fd, "w") as f:
+        f.write("ts,symbol,n_events,window_min,T_min,mu,alpha,beta,"
+                "branching_ratio,endogeneity,mr_override\n")
+        f.write("t,ETH,900,120,119,0.1,0.2,1.0,0.20,EXOGENOUS,active\n")
+        f.write("t,STRK,500,120,119,0.1,0.4,1.0,0.40,MIXED,active\n")
+    try:
+        v = endogeneity_verdict(path)
+        assert v["regime"] == "MIXED"
+        assert v["mr_override"] == "active"             # MIXED does not sleep
+        assert v["contagion_leader"] == "STRK"
+    finally:
+        _os.unlink(path)
+    # fail-open: missing file / header-only / unreadable -> active
+    v_missing = endogeneity_verdict("/nonexistent/hawkes.csv")
+    assert v_missing["mr_override"] == "active"
+    assert v_missing["regime"] == "UNKNOWN"
+    assert v_missing["contagion_leader"] is None
+    fd, path2 = tempfile.mkstemp(suffix=".csv")
+    with _os.fdopen(fd, "w") as f:
+        f.write("ts,symbol,branching_ratio,endogeneity\n")   # header only
+    try:
+        v_empty = endogeneity_verdict(path2)
+        assert v_empty["mr_override"] == "active" and v_empty["rows"] == 0
+    finally:
+        _os.unlink(path2)
+
+
+def test_hawkes_build_row_offline():
+    from demobot.hawkes import simulate_hawkes
+    import importlib.util as _ilu
+    import os as _os
+    here = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    spec = _ilu.spec_from_file_location(
+        "hawkes_scan", _os.path.join(here, "scripts", "hawkes_scan.py"))
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)     # import-only: main() is __main__-guarded
+    # short feed: NO-FIT, explicitly cap-biased, MR stays active
+    row = mod.build_row("ZRO", [1.0, 2.0, 3.0], "t")
+    assert row["endogeneity"].startswith("NO-FIT")
+    assert "no fit" in row["mr_override"] and row["mu"] == ""
+    # healthy synthetic feed: full fit path
+    evs = simulate_hawkes(2.0, 1.0, 2.5, 300, seed=11)
+    row2 = mod.build_row("ETH", evs, "t")
+    assert row2["n_events"] == len(evs)
+    assert row2["endogeneity"] in ("EXOGENOUS", "MIXED", "CASCADE", "CRITICAL")
+    assert row2["mr_override"] in ("sleep", "active")
+    assert 0.0 <= row2["branching_ratio"] <= 1.0
+    assert row2["T_min"] > 0
+
+
+def test_hawkes_scan_script_shape_and_symbols():
+    import importlib.util as _ilu
+    import os as _os
+    here = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    spec = _ilu.spec_from_file_location(
+        "hawkes_scan_shape", _os.path.join(here, "scripts", "hawkes_scan.py"))
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.SYMBOLS == ["ZRO", "STRK", "ALGO", "TRUMP", "ZEC",
+                           "NEAR", "ATOM", "ETH"]
+    assert mod.COLS[0] == "ts" and mod.COLS[-1] == "mr_override"
+    assert "hawkes_scan_latest.csv" in mod.CSV_PATH
+    assert mod.MIN_EVENTS == 100
+
+
 def run_all():
     failures = 0
     skipped = 0
